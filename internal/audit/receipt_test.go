@@ -92,6 +92,10 @@ func TestCanonicalJSONGoldenCrossLanguageVector(t *testing.T) {
 	if digest1 != digest2 {
 		t.Fatalf("canonical digest mismatch across key orders: %s != %s", digest1, digest2)
 	}
+	const wantCrossLangSHA = "0c91e06c3b50519e1d70eb60052e12f438d31ccebbf394e0cf56a58429984a2d"
+	if digest1 != wantCrossLangSHA {
+		t.Fatalf("cross-language SHA-256 mismatch with PEARL.observer Node verifier: got %s want %s", digest1, wantCrossLangSHA)
+	}
 }
 
 func TestActiveMiningSecDenominatorExcludesIdleTime(t *testing.T) {
