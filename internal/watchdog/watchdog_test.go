@@ -157,3 +157,17 @@ func TestWatchdogAutoAttestsRunningMinerBinary(t *testing.T) {
 		t.Fatalf("expected inferred BzMiner/100.82 from path, got %+v", snap.Miner)
 	}
 }
+
+func TestNativeOSProcessPathResolverOnCurrentProcess(t *testing.T) {
+	p, err := resolveOSProcessPath(context.Background(), os.Getpid())
+	if err != nil {
+		t.Fatalf("resolveOSProcessPath(self): %v", err)
+	}
+	if p == "" {
+		t.Fatalf("expected non-empty executable path for current process")
+	}
+	sha, err := config.FileSHA256(p)
+	if err != nil || len(sha) != 64 {
+		t.Fatalf("failed to SHA-256 hash resolved executable %q: sha=%q err=%v", p, sha, err)
+	}
+}

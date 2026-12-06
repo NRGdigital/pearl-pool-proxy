@@ -16,14 +16,16 @@ import (
 )
 
 const (
-	Version          = "1.0.0"
-	DefaultListen    = "0.0.0.0:3333"
-	DefaultUpstream  = "stratum+tcp://prl.gpupool.org:3336"
-	DefaultWallet    = "prl1ppdrg3kh7226w5ttlrnj3jhxhwxl4arewhvgsjxu5d63vahudkneq4phzun"
-	DefaultAPIListen = "127.0.0.1:3334"
-	DefaultReportURL = "https://api.pearl.observer/v1/audits"
-	DefaultBzMiner   = "http://127.0.0.1:4014"
-	DefaultMinerProc = "bzminer"
+	Version            = "1.1.0"
+	DefaultListen      = "0.0.0.0:3333"
+	DefaultUpstream    = "stratum+tcp://prl.gpupool.org:3336"
+	DefaultWallet      = "prl1ppdrg3kh7226w5ttlrnj3jhxhwxl4arewhvgsjxu5d63vahudkneq4phzun"
+	DefaultAPIListen   = "127.0.0.1:3334"
+	DefaultReportURL   = "https://api.pearl.observer/v1/audits"
+	DefaultObserverURL = "https://pearl.observer"
+	DefaultObserverAPI = "https://api.pearl.observer"
+	DefaultBzMiner     = "http://127.0.0.1:4014"
+	DefaultMinerProc   = "bzminer"
 )
 
 // Config holds runtime settings for pearl-pool-proxy.
@@ -40,6 +42,8 @@ type Config struct {
 	APIListenAddr           string
 	APIPort                 int
 	ReportURL               string
+	ObserverURL             string
+	ObserverAPIBase         string
 	BzMinerURL              string
 	BzMinerPort             int
 	PoolAPIURL              string
@@ -55,6 +59,7 @@ type Config struct {
 	BzMinerInterval         time.Duration
 	DisableWatchdog         bool
 	DisableBzMiner          bool
+	DisableObserverPoll     bool
 	ShowVersion             bool
 }
 
@@ -69,6 +74,8 @@ func Parse(args []string) (*Config, error) {
 	fs.StringVar(&cfg.ExpectedWallet, "wallet", DefaultWallet, "Expected PRL wallet address audited on every mining.authorize")
 	fs.StringVar(&cfg.APIListenAddr, "api-listen", DefaultAPIListen, "Local MCP & HTTP audit API listen address (host:port)")
 	fs.StringVar(&cfg.ReportURL, "report-url", DefaultReportURL, "Pearl Observer audit receipt ingestion endpoint")
+	fs.StringVar(&cfg.ObserverURL, "observer-url", DefaultObserverURL, "Canonical Pearl Observer web base URL for deep links")
+	fs.StringVar(&cfg.ObserverAPIBase, "observer-api-base", DefaultObserverAPI, "Pearl Observer REST API base URL for network difficulty & won-pearl verification")
 	fs.StringVar(&cfg.BzMinerURL, "bzminer-url", DefaultBzMiner, "BzMiner local HTTP API base URL (/api/snapshot with /status fallback)")
 	fs.StringVar(&cfg.PoolAPIURL, "pool-api-url", "", "Optional pool HTTP telemetry endpoint for 3-way pool hashrate reconciliation")
 	fs.StringVar(&cfg.MinerProc, "miner-proc", DefaultMinerProc, "Miner process name substring watched by the OS socket watchdog")
@@ -82,6 +89,7 @@ func Parse(args []string) (*Config, error) {
 	fs.DurationVar(&cfg.BzMinerInterval, "bzminer-interval", 10*time.Second, "Polling interval for the BzMiner local API")
 	fs.BoolVar(&cfg.DisableWatchdog, "no-watchdog", false, "Disable OS socket watchdog")
 	fs.BoolVar(&cfg.DisableBzMiner, "no-bzminer", false, "Disable BzMiner local HTTP API poller")
+	fs.BoolVar(&cfg.DisableObserverPoll, "no-observer-poll", false, "Disable background Pearl Observer network difficulty and won-pearl poller")
 	fs.BoolVar(&cfg.ShowVersion, "version", false, "Print version and exit")
 
 	if err := fs.Parse(args); err != nil {
@@ -150,6 +158,14 @@ func (c *Config) validate() error {
 	if c.ReceiptDir == "" {
 		c.ReceiptDir = "."
 	}
+	c.ObserverURL = strings.TrimRight(strings.TrimSpace(c.ObserverURL), "/")
+	if c.ObserverURL == "" {
+		c.ObserverURL = DefaultObserverURL
+	}
+	c.ObserverAPIBase = strings.TrimRight(strings.TrimSpace(c.ObserverAPIBase), "/")
+	if c.ObserverAPIBase == "" {
+		c.ObserverAPIBase = DefaultObserverAPI
+	}
 
 	if c.MinerBinPath != "" {
 		sum, err := FileSHA256(c.MinerBinPath)
@@ -212,4 +228,26 @@ func FileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// PoolSlug normalizes a pool host or display name into PEARL.observer's /mining?pool=<slug> convention.
+func PoolSlug(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "prl.")
+	for _, suffix := range []string{".org", ".com", ".net", ".io", ".network"} {
+		s = strings.TrimSuffix(s, suffix)
+	}
+	var b strings.Builder
+	prevDash := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
 }

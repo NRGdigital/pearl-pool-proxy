@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -54,9 +53,9 @@ type Watchdog struct {
 	state        *audit.State
 	logger       *log.Logger
 
-	attestMu        sync.Mutex
-	triedPIDs       map[int]bool
-	cachedPathSHA   map[string]string
+	attestMu      sync.Mutex
+	pidAttempts   map[int]int
+	cachedPathSHA map[string]string
 }
 
 // NewWatchdog creates a cross-platform socket watchdog.
@@ -83,7 +82,7 @@ func NewWatchdog(procFilter string, proxyPort, apiPort, bzMinerPort int, interva
 		resolver:      osExeResolver{},
 		state:         state,
 		logger:        logger,
-		triedPIDs:     make(map[int]bool),
+		pidAttempts:   make(map[int]int),
 		cachedPathSHA: make(map[string]string),
 	}
 }
@@ -131,9 +130,7 @@ func (w *Watchdog) ScanOnce(ctx context.Context) ([]SocketRecord, error) {
 		return nil, err
 	}
 
-	if len(recs) > 0 {
-		w.maybeAttestRunningBinary(ctx, recs)
-	}
+	w.maybeAttestRunningBinary(ctx, recs)
 
 	bypasses := w.FilterBypassSockets(recs)
 	addrs := make([]string, 0, len(bypasses))
@@ -153,19 +150,38 @@ func (w *Watchdog) maybeAttestRunningBinary(ctx context.Context, recs []SocketRe
 	if w.state.HasBinarySHA256() || w.resolver == nil {
 		return
 	}
-	for _, r := range recs {
+	candidates := make([]SocketRecord, 0, len(recs)+2)
+	candidates = append(candidates, recs...)
+	// If no active socket matched yet on Windows, fall back to direct tasklist PID lookup so binary_sha256 is attested immediately.
+	if len(candidates) == 0 && runtime.GOOS == "windows" {
+		scanCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		tlOut, err := exec.CommandContext(scanCtx, "tasklist", "/FO", "CSV", "/NH").Output()
+		cancel()
+		if err == nil {
+			for pid, proc := range ParseWindowsTasklistCSV(string(tlOut), w.procFilter) {
+				candidates = append(candidates, SocketRecord{PID: pid, Process: proc})
+			}
+		}
+	}
+
+	seenPID := make(map[int]struct{}, len(candidates))
+	for _, r := range candidates {
 		if r.PID <= 0 {
 			continue
 		}
-		w.attestMu.Lock()
-		alreadyTried := w.triedPIDs[r.PID]
-		if !alreadyTried {
-			w.triedPIDs[r.PID] = true
-		}
-		w.attestMu.Unlock()
-		if alreadyTried {
+		if _, dup := seenPID[r.PID]; dup {
 			continue
 		}
+		seenPID[r.PID] = struct{}{}
+
+		w.attestMu.Lock()
+		attempts := w.pidAttempts[r.PID]
+		if attempts >= 3 {
+			w.attestMu.Unlock()
+			continue
+		}
+		w.pidAttempts[r.PID] = attempts + 1
+		w.attestMu.Unlock()
 
 		exePath, err := w.resolver.ResolvePath(ctx, r.PID)
 		if err != nil || strings.TrimSpace(exePath) == "" {
@@ -289,35 +305,7 @@ func (osScanner) Scan(ctx context.Context, procFilter string) ([]SocketRecord, e
 type osExeResolver struct{}
 
 func (osExeResolver) ResolvePath(ctx context.Context, pid int) (string, error) {
-	if pid <= 0 {
-		return "", errors.New("invalid pid")
-	}
-	resCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-
-	switch runtime.GOOS {
-	case "windows":
-		cmd := fmt.Sprintf("(Get-Process -Id %d -ErrorAction SilentlyContinue).Path", pid)
-		out, err := exec.CommandContext(resCtx, "powershell", "-NoProfile", "-NonInteractive", "-Command", cmd).Output()
-		if err != nil {
-			return "", err
-		}
-		p := strings.TrimSpace(string(out))
-		if p == "" {
-			return "", errors.New("process path unavailable")
-		}
-		return p, nil
-
-	case "linux":
-		target, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-		if err != nil {
-			return "", err
-		}
-		return strings.TrimSuffix(strings.TrimSpace(target), " (deleted)"), nil
-
-	default:
-		return "", errors.New("exe path resolution unsupported on " + runtime.GOOS)
-	}
+	return resolveOSProcessPath(ctx, pid)
 }
 
 func discoverLocalIPs() map[string]struct{} {

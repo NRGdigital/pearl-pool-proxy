@@ -1,8 +1,10 @@
 package audit
 
 import (
+	"fmt"
 	"math"
 	"math/big"
+	"net/url"
 	"runtime"
 	"sort"
 	"strings"
@@ -13,9 +15,11 @@ import (
 )
 
 const (
-	SchemaVersion  = "pearl.audit.v1"
-	maxRTTSamples  = 4096
-	maxAlertEvents = 256
+	SchemaVersion        = "pearl.audit.v1"
+	maxRTTSamples        = 4096
+	maxAlertEvents       = 256
+	maxTimeseriesBuckets = 120
+	maxPearlsWon         = 64
 )
 
 // WalletSwitchAlert records an observed mining.authorize or submit using a wallet other than ExpectedWallet.
@@ -61,6 +65,34 @@ type PoolAPISample struct {
 	HashrateHS float64
 }
 
+// TimeseriesPoint is one 1-minute rolling telemetry sample for charts and sparklines.
+type TimeseriesPoint struct {
+	TS              int64    `json:"ts"`
+	MinerReportedHS *float64 `json:"miner_reported_hs"`
+	ProxyVerifiedHS float64  `json:"proxy_verified_hs"`
+	AvgRTTMS        *float64 `json:"avg_rtt_ms"`
+	BypassActive    bool     `json:"bypass_active"`
+}
+
+// PearlWon records a Pearl block won by this audited session (either meeting network difficulty or chain-indexed).
+type PearlWon struct {
+	Height    int64   `json:"height"`
+	Hash      string  `json:"hash,omitempty"`
+	JobID     string  `json:"job_id,omitempty"`
+	FoundAt   int64   `json:"found_at"`
+	Source    string  `json:"source"`
+	ShareDiff float64 `json:"share_diff,omitempty"`
+	PearlURL  string  `json:"pearl_url"`
+}
+
+// ObserverLinks provides verified canonical deep links into https://pearl.observer.
+type ObserverLinks struct {
+	ExplorerURL   string `json:"explorer_url"`
+	PoolMiningURL string `json:"pool_mining_url"`
+	BenchmarksURL string `json:"benchmarks_url"`
+	WalletURL     string `json:"wallet_url"`
+}
+
 // LiveSnapshot is returned by /audit/live and the MCP get_live_audit tool.
 type LiveSnapshot struct {
 	Status                 string                 `json:"status"`
@@ -76,6 +108,9 @@ type LiveSnapshot struct {
 	HashrateReconciliation HashrateReconciliation `json:"hashrate_reconciliation"`
 	DevFeeWatchdog         WatchdogStats          `json:"devfee_watchdog"`
 	MinerLatestAPI         *MinerLatestAPI        `json:"miner_latest_api,omitempty"`
+	Timeseries             []TimeseriesPoint      `json:"timeseries"`
+	PearlsWon              []PearlWon             `json:"pearls_won"`
+	Links                  ObserverLinks          `json:"links"`
 }
 
 // MinerLatestAPI holds diagnostic telemetry from the latest BzMiner API poll.
@@ -226,6 +261,21 @@ type State struct {
 	bypassActive     bool
 	bypassDests      map[string]*BypassDestination
 	watchdogLastErr  string
+
+	// 1-minute rolling timeseries & won-pearl tracking
+	tsBuckets         []*minuteBucket
+	networkDifficulty float64
+	pearlsWon         []PearlWon
+}
+
+type minuteBucket struct {
+	ts           int64
+	work         *big.Int
+	rttSumMS     float64
+	rttCount     int64
+	minerHSSum   float64
+	minerHSCount int64
+	bypassActive bool
 }
 
 // NewState creates an initialized audit State.
@@ -240,6 +290,8 @@ func NewState(cfg *config.Config) *State {
 		watchdogOS:       runtime.GOOS,
 		watchdogInterval: cfg.WatchdogInterval,
 		bypassDests:      make(map[string]*BypassDestination),
+		tsBuckets:        make([]*minuteBucket, 0, 64),
+		pearlsWon:        make([]PearlWon, 0),
 	}
 }
 
@@ -429,6 +481,78 @@ func (s *State) RecordShareAck(accepted bool, rtt time.Duration, shareDiff float
 	} else {
 		s.sharesRejectedPool++
 	}
+
+	b := s.ensureMinuteBucketLocked(time.Now().UTC())
+	b.rttSumMS += rttMS
+	b.rttCount++
+	if accepted && shareWork != nil && shareWork.Sign() > 0 {
+		b.work.Add(b.work, shareWork)
+	}
+}
+
+// SetNetworkDifficulty updates the latest Pearl mainnet block difficulty used for won-pearl detection.
+func (s *State) SetNetworkDifficulty(diff float64) {
+	if diff <= 0 || math.IsNaN(diff) || math.IsInf(diff, 0) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.networkDifficulty = diff
+}
+
+// NetworkDifficulty returns the latest observed Pearl network difficulty (0 if unknown).
+func (s *State) NetworkDifficulty() float64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.networkDifficulty
+}
+
+// RecordPearlWon records or enriches a Pearl block won by this audited session.
+func (s *State) RecordPearlWon(height int64, hash, jobID, source string, shareDiff float64, foundAt time.Time) {
+	if height <= 0 && strings.TrimSpace(hash) == "" {
+		return
+	}
+	hash = strings.ToLower(strings.TrimSpace(hash))
+	base := strings.TrimRight(s.cfg.ObserverURL, "/")
+	if base == "" {
+		base = config.DefaultObserverURL
+	}
+	pearlURL := base + "/pearl/"
+	if height > 0 {
+		pearlURL += fmt.Sprintf("%d", height)
+	} else {
+		pearlURL += url.PathEscape(hash)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.pearlsWon {
+		if (height > 0 && s.pearlsWon[i].Height == height) || (hash != "" && s.pearlsWon[i].Hash == hash) {
+			if s.pearlsWon[i].Hash == "" && hash != "" {
+				s.pearlsWon[i].Hash = hash
+			}
+			if s.pearlsWon[i].Height == 0 && height > 0 {
+				s.pearlsWon[i].Height = height
+				s.pearlsWon[i].PearlURL = base + fmt.Sprintf("/pearl/%d", height)
+			}
+			if source == "chain_indexed" {
+				s.pearlsWon[i].Source = source
+			}
+			return
+		}
+	}
+	if len(s.pearlsWon) >= maxPearlsWon {
+		return
+	}
+	s.pearlsWon = append(s.pearlsWon, PearlWon{
+		Height:    height,
+		Hash:      hash,
+		JobID:     jobID,
+		FoundAt:   foundAt.UTC().Unix(),
+		Source:    source,
+		ShareDiff: round4(shareDiff),
+		PearlURL:  pearlURL,
+	})
 }
 
 // RecordWalletSwitch records an unauthorized wallet detected in mining.authorize or submit.
@@ -456,6 +580,13 @@ func (s *State) RecordBzMinerSample(sample BzMinerSample) {
 	if sample.HashrateHS > 0 && !math.IsNaN(sample.HashrateHS) && !math.IsInf(sample.HashrateHS, 0) {
 		s.minerAPISamples++
 		s.minerHashSumHS += sample.HashrateHS
+		ts := sample.Timestamp
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		b := s.ensureMinuteBucketLocked(ts)
+		b.minerHSSum += sample.HashrateHS
+		b.minerHSCount++
 	}
 	if len(sample.GPUModels) > 0 {
 		s.gpuModels = append([]string(nil), sample.GPUModels...)
@@ -533,10 +664,12 @@ func (s *State) RecordWatchdogPoll(now time.Time, interval time.Duration, remote
 	}
 	s.watchdogLastErr = ""
 	ts := now.UTC().Unix()
+	bucket := s.ensureMinuteBucketLocked(now.UTC())
 	if len(remoteAddrs) == 0 {
 		s.bypassActive = false
 		return
 	}
+	bucket.bypassActive = true
 	if !s.bypassActive {
 		s.bypassEvents++
 		s.bypassActive = true
@@ -630,6 +763,99 @@ func (s *State) LiveSnapshot(now time.Time) LiveSnapshot {
 		HashrateReconciliation: recon,
 		DevFeeWatchdog:         wd,
 		MinerLatestAPI:         latestAPI,
+		Timeseries:             s.buildTimeseriesLocked(nowUTC),
+		PearlsWon:              s.buildPearlsWonLocked(),
+		Links:                  s.buildObserverLinksLocked(),
+	}
+}
+
+func (s *State) ensureMinuteBucketLocked(t time.Time) *minuteBucket {
+	minuteTS := (t.UTC().Unix() / 60) * 60
+	if n := len(s.tsBuckets); n > 0 && s.tsBuckets[n-1].ts == minuteTS {
+		return s.tsBuckets[n-1]
+	}
+	for _, b := range s.tsBuckets {
+		if b.ts == minuteTS {
+			return b
+		}
+	}
+	b := &minuteBucket{ts: minuteTS, work: new(big.Int)}
+	s.tsBuckets = append(s.tsBuckets, b)
+	sort.Slice(s.tsBuckets, func(i, j int) bool { return s.tsBuckets[i].ts < s.tsBuckets[j].ts })
+	if len(s.tsBuckets) > maxTimeseriesBuckets {
+		s.tsBuckets = s.tsBuckets[len(s.tsBuckets)-maxTimeseriesBuckets:]
+	}
+	return b
+}
+
+func (s *State) buildTimeseriesLocked(nowUTC time.Time) []TimeseriesPoint {
+	out := make([]TimeseriesPoint, 0, len(s.tsBuckets))
+	nowUnix := nowUTC.Unix()
+	currentMinute := (nowUnix / 60) * 60
+	for _, b := range s.tsBuckets {
+		var minerPtr *float64
+		if b.minerHSCount > 0 {
+			v := round4(b.minerHSSum / float64(b.minerHSCount))
+			minerPtr = &v
+		}
+		var rttPtr *float64
+		if b.rttCount > 0 {
+			v := round4(b.rttSumMS / float64(b.rttCount))
+			rttPtr = &v
+		}
+		windowSec := 60.0
+		if b.ts == currentMinute {
+			startRef := b.ts
+			if !s.activeWindowStart.IsZero() && s.activeWindowStart.Unix() > startRef {
+				startRef = s.activeWindowStart.Unix()
+			}
+			elapsed := float64(nowUnix - startRef)
+			if elapsed < 1 {
+				elapsed = 1
+			}
+			if elapsed < windowSec {
+				windowSec = elapsed
+			}
+		}
+		proxyHS := 0.0
+		if b.work.Sign() > 0 {
+			wf, _ := new(big.Float).SetInt(b.work).Float64()
+			if !math.IsNaN(wf) && !math.IsInf(wf, 0) {
+				proxyHS = round4(wf / windowSec)
+			}
+		}
+		out = append(out, TimeseriesPoint{
+			TS:              b.ts,
+			MinerReportedHS: minerPtr,
+			ProxyVerifiedHS: proxyHS,
+			AvgRTTMS:        rttPtr,
+			BypassActive:    b.bypassActive,
+		})
+	}
+	return out
+}
+
+func (s *State) buildPearlsWonLocked() []PearlWon {
+	out := make([]PearlWon, len(s.pearlsWon))
+	copy(out, s.pearlsWon)
+	return out
+}
+
+func (s *State) buildObserverLinksLocked() ObserverLinks {
+	base := strings.TrimRight(s.cfg.ObserverURL, "/")
+	if base == "" {
+		base = config.DefaultObserverURL
+	}
+	slug := config.PoolSlug(s.cfg.UpstreamHost)
+	poolMiningURL := base + "/mining"
+	if slug != "" {
+		poolMiningURL += "?pool=" + url.QueryEscape(slug)
+	}
+	return ObserverLinks{
+		ExplorerURL:   base + "/",
+		PoolMiningURL: poolMiningURL,
+		BenchmarksURL: base + "/benchmarks",
+		WalletURL:     base + "/address/" + url.PathEscape(s.cfg.ExpectedWallet),
 	}
 }
 

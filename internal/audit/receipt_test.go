@@ -122,6 +122,57 @@ func TestActiveMiningSecDenominatorExcludesIdleTime(t *testing.T) {
 	if snap.DevFeeWatchdog.BypassPct != 20.0 {
 		t.Fatalf("expected bypass_pct=20.0 (2s/10s), got %v", snap.DevFeeWatchdog.BypassPct)
 	}
+	if len(snap.Timeseries) == 0 {
+		t.Fatalf("expected rolling 1-minute timeseries populated")
+	}
+	if snap.Links.PoolMiningURL != "https://pearl.observer/mining?pool=gpupool" {
+		t.Fatalf("unexpected pool_mining_url: %q", snap.Links.PoolMiningURL)
+	}
+	if snap.Links.BenchmarksURL != "https://pearl.observer/benchmarks" {
+		t.Fatalf("unexpected benchmarks_url: %q", snap.Links.BenchmarksURL)
+	}
+	if snap.Links.WalletURL != "https://pearl.observer/address/"+config.DefaultWallet {
+		t.Fatalf("unexpected wallet_url: %q", snap.Links.WalletURL)
+	}
+}
+
+func TestChainTrackerDetectsIndexedWonPearlAndNetworkDiff(t *testing.T) {
+	nowUnix := time.Now().UTC().Unix()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/state":
+			_, _ = w.Write([]byte(`{"sim":false,"recent":[{"height":154000,"hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","difficulty":5000000000000}]}`))
+		case strings.HasPrefix(r.URL.Path, "/api/address/"):
+			_, _ = w.Write([]byte(`{"rows":[{"id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","height":154000,"time":` + jsonInt(nowUnix+5) + `,"amount":1800}]}`))
+		case r.URL.Path == "/api/pearl/154000":
+			_, _ = w.Write([]byte(`{"p":{"height":154000,"hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","time":` + jsonInt(nowUnix+5) + `},"rows":[{"id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg, _ := config.Parse([]string{"--no-watchdog", "--no-bzminer", "--no-observer-poll"})
+	state := NewState(cfg)
+	tracker := NewChainTracker(srv.URL, cfg.ExpectedWallet, time.Minute, state, nil)
+	tracker.PollOnce(context.Background())
+
+	if state.NetworkDifficulty() != 5000000000000 {
+		t.Fatalf("expected network difficulty updated, got %v", state.NetworkDifficulty())
+	}
+	snap := state.LiveSnapshot(time.Now().UTC())
+	if len(snap.PearlsWon) != 1 || snap.PearlsWon[0].Height != 154000 {
+		t.Fatalf("expected 1 won pearl at height 154000, got %+v", snap.PearlsWon)
+	}
+	if snap.PearlsWon[0].PearlURL != "https://pearl.observer/pearl/154000" {
+		t.Fatalf("unexpected pearl_url: %q", snap.PearlsWon[0].PearlURL)
+	}
+}
+
+func jsonInt(v int64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
 }
 
 func TestPersistAndSubmitReceipt(t *testing.T) {

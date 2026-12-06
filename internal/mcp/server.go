@@ -20,7 +20,8 @@ import (
 )
 
 const (
-	defaultProtocolVersion = "2025-03-26"
+	defaultProtocolVersion = "2025-11-25"
+	latestProtocolVersion  = "2026-07-28"
 	maxMCPBodyBytes        = 1 * 1024 * 1024
 )
 
@@ -197,6 +198,18 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch req.Method {
+	case "server/discover":
+		writeRPCResult(w, req.ID, map[string]any{
+			"protocolVersion": latestProtocolVersion,
+			"capabilities":    serverCapabilities(),
+			"serverInfo": map[string]any{
+				"name":    "pearl-pool-proxy",
+				"version": config.Version,
+			},
+			"tools":     toolDefinitions(),
+			"resources": resourceDefinitions(),
+		})
+
 	case "initialize":
 		proto := defaultProtocolVersion
 		var initParams struct {
@@ -204,17 +217,13 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(req.Params) > 0 && json.Unmarshal(req.Params, &initParams) == nil && initParams.ProtocolVersion != "" {
 			switch initParams.ProtocolVersion {
-			case "2024-11-05", "2025-03-26", "2025-06-18":
+			case "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28":
 				proto = initParams.ProtocolVersion
 			}
 		}
 		writeRPCResult(w, req.ID, map[string]any{
 			"protocolVersion": proto,
-			"capabilities": map[string]any{
-				"tools": map[string]any{
-					"listChanged": false,
-				},
-			},
+			"capabilities":    serverCapabilities(),
 			"serverInfo": map[string]any{
 				"name":    "pearl-pool-proxy",
 				"version": config.Version,
@@ -229,12 +238,76 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			"tools": toolDefinitions(),
 		})
 
+	case "resources/list":
+		writeRPCResult(w, req.ID, map[string]any{
+			"resources": resourceDefinitions(),
+		})
+
+	case "resources/read":
+		s.handleResourceRead(w, req)
+
 	case "tools/call":
 		s.handleToolCall(r.Context(), w, req)
 
 	default:
 		writeRPCError(w, http.StatusOK, req.ID, -32601, "Method not found: "+req.Method, nil)
 	}
+}
+
+func serverCapabilities() map[string]any {
+	return map[string]any{
+		"tools": map[string]any{
+			"listChanged": false,
+		},
+		"resources": map[string]any{
+			"subscribe":   false,
+			"listChanged": false,
+		},
+	}
+}
+
+func resourceDefinitions() []map[string]any {
+	return []map[string]any{
+		{
+			"uri":         LiveAuditResourceURI,
+			"name":        "Pearl Pool Proxy Live Audit Dashboard",
+			"description": "Interactive monochrome + rose dashboard rendering 3-way hashrate bars, RTT sparkline, devfee timeline, won pearls, and pearl.observer links.",
+			"mimeType":    MCPAppMIMEType,
+			"_meta": map[string]any{
+				"ui": map[string]any{
+					"prefersBorder": false,
+				},
+			},
+		},
+	}
+}
+
+func (s *Server) handleResourceRead(w http.ResponseWriter, req rpcRequest) {
+	var params struct {
+		URI string `json:"uri"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.URI) == "" {
+		writeRPCError(w, http.StatusOK, req.ID, -32602, "Invalid params: expected {uri}", nil)
+		return
+	}
+	if params.URI != LiveAuditResourceURI {
+		writeRPCError(w, http.StatusOK, req.ID, -32602, "Unknown resource URI: "+params.URI, nil)
+		return
+	}
+	writeRPCResult(w, req.ID, map[string]any{
+		"contents": []map[string]any{
+			{
+				"uri":      LiveAuditResourceURI,
+				"mimeType": MCPAppMIMEType,
+				"text":     LiveAuditAppHTML,
+				"_meta": map[string]any{
+					"ui": map[string]any{
+						"prefersBorder": false,
+					},
+				},
+			},
+		},
+	})
 }
 
 func (s *Server) handleToolCall(ctx context.Context, w http.ResponseWriter, req rpcRequest) {
@@ -326,7 +399,19 @@ func toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "get_live_audit",
-			"description": "Return the live Pearl Pool Proxy auditing snapshot: Stratum share metrics, local stale/duplicate drops, pool ack RTT (min/avg/max/p95 ms), wallet-switch alerts, 3-way hashrate reconciliation (proxy vs BzMiner API vs optional pool API), and devfee bypass summary.",
+			"description": "Return the live Pearl Pool Proxy auditing snapshot: Stratum share metrics, local stale/duplicate drops, pool ack RTT (min/avg/max/p95 ms), 1-minute rolling timeseries, won pearls, wallet-switch alerts, 3-way hashrate reconciliation, devfee bypass summary, and clickable pearl.observer deep links.",
+			"annotations": map[string]any{
+				"readOnlyHint":    true,
+				"destructiveHint": false,
+				"idempotentHint":  true,
+				"openWorldHint":   false,
+			},
+			"_meta": map[string]any{
+				"ui": map[string]any{
+					"resourceUri": LiveAuditResourceURI,
+				},
+				"ui/resourceUri": LiveAuditResourceURI,
+			},
 			"inputSchema": map[string]any{
 				"type":                 "object",
 				"properties":           map[string]any{},
@@ -336,6 +421,12 @@ func toolDefinitions() []map[string]any {
 		{
 			"name":        "check_devfee_bypass",
 			"description": "Run an immediate cross-platform OS socket scan (netstat/tasklist on Windows, ss -tnp on Linux) for the monitored miner process and return all outbound TCP sockets bypassing the local proxy port alongside cumulative hidden devfee diversion stats.",
+			"annotations": map[string]any{
+				"readOnlyHint":    true,
+				"destructiveHint": false,
+				"idempotentHint":  true,
+				"openWorldHint":   false,
+			},
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -351,6 +442,12 @@ func toolDefinitions() []map[string]any {
 		{
 			"name":        "submit_audit_receipt",
 			"description": "Finalize a canonical pearl.audit.v1 receipt with SHA-256 integrity digest, persist audit_receipt_<id>.json locally, and POST it to Pearl Observer (or save locally only when dry_run is true).",
+			"annotations": map[string]any{
+				"readOnlyHint":    false,
+				"destructiveHint": false,
+				"idempotentHint":  false,
+				"openWorldHint":   true,
+			},
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

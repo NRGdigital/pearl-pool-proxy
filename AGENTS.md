@@ -17,7 +17,7 @@ Zero third-party Go modules are permitted. Keep `go.mod` free of external `requi
    ```sh
    ./pearl-pool-proxy --listen 0.0.0.0:3333 --upstream stratum+tcp://prl.gpupool.org:3336 --wallet <EXPECTED_PRL_WALLET> --bzminer-url http://127.0.0.1:4014
    ```
-   Pass `--miner-bin <path>` when the miner executable path is known so `binary_sha256` is attested in receipts.
+   `binary_sha256` is auto-resolved from the running miner executable on Windows/Linux (or pass `--miner-bin <path>` explicitly).
 2. **Verify liveness**: `GET http://127.0.0.1:3334/health` returns `status: "ok"` and `active_sessions`.
 3. **Point miner at proxy**: configure the miner pool URL to `stratum+tcp://127.0.0.1:3333` with its HTTP API enabled on `127.0.0.1:4014` (or match `--bzminer-url`).
 4. **Inspect live telemetry via MCP** (`POST http://127.0.0.1:3334/mcp`):
@@ -36,9 +36,9 @@ Zero third-party Go modules are permitted. Keep `go.mod` free of external `requi
 - `internal/config`: Flag parsing, upstream TCP/TLS URL normalization, `--miner-bin` SHA-256 attestation.
 - `internal/stratum`: 4 MiB line framing, dual-dialect parser (GPUpool Pearl object + classic Stratum V1 arrays), exact Pearl work/difficulty math, stale/dup local dropping, wallet-switch alerting, RTT accounting.
 - `internal/bzminer`: `/api/snapshot` + `/status` fallback HTTP poller + optional pool API poller.
-- `internal/watchdog`: Windows (`tasklist` + `netstat -ano`) and Linux (`ss -tnp`) outbound bypass detector.
-- `internal/audit`: Thread-safe telemetry aggregator, `pearl.audit.v1` canonical JSON serializer, SHA-256 verification, atomic receipt persistence, and HTTP submitter.
-- `internal/mcp`: Local HTTP server (`/health`, `/audit/live`, `/mcp` Streamable HTTP JSON-RPC 2.0).
+- `internal/watchdog`: Windows (`tasklist` + `netstat -ano` + Win32 `QueryFullProcessImageNameW` / PowerShell fallback) and Linux (`ss -tnp` + `/proc/<pid>/exe`) outbound bypass & binary-attestation detector.
+- `internal/audit`: Thread-safe telemetry aggregator (`timeseries`, `pearls_won`, `links`), background `api.pearl.observer` chain/won-pearl tracker (`chain.go`), `pearl.audit.v1` canonical JSON serializer, SHA-256 verification, atomic receipt persistence, and HTTP submitter.
+- `internal/mcp`: Local HTTP server (`/health`, `/audit/live`, `/mcp` Streamable HTTP JSON-RPC 2.0 supporting MCP `2026-07-28` `server/discover` and `2025-11-25` `initialize`, plus zero-CDN MCP App `ui://pearl-observer/live-audit.html`).
 
 ## Protocol Invariants (Do Not Break)
 

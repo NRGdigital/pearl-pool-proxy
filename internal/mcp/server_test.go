@@ -73,23 +73,42 @@ func TestMCPEndpointsAndTools(t *testing.T) {
 		t.Fatalf("unexpected /audit/live response: %d %s", liveRec.Code, liveRec.Body.String())
 	}
 
-	// 3. MCP initialize
-	initRec := postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`)
+	// 3. MCP 2026-07-28 stateless server/discover
+	discRec := postMCP(t, h, `{"jsonrpc":"2.0","id":10,"method":"server/discover","params":{}}`)
+	if discRec.Code != http.StatusOK || !strings.Contains(discRec.Body.String(), `"2026-07-28"`) || !strings.Contains(discRec.Body.String(), LiveAuditResourceURI) {
+		t.Fatalf("server/discover failed: %d %s", discRec.Code, discRec.Body.String())
+	}
+
+	// 4. MCP 2025-11-25 initialize (backward-compatible)
+	initRec := postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`)
 	if initRec.Code != http.StatusOK || initRec.Header().Get("Mcp-Session-Id") == "" {
 		t.Fatalf("initialize failed: %d %s", initRec.Code, initRec.Body.String())
 	}
-	if !strings.Contains(initRec.Body.String(), `"pearl-pool-proxy"`) {
-		t.Fatalf("missing serverInfo in initialize: %s", initRec.Body.String())
+	if !strings.Contains(initRec.Body.String(), `"pearl-pool-proxy"`) || !strings.Contains(initRec.Body.String(), `"2025-11-25"`) || !strings.Contains(initRec.Body.String(), `"resources"`) {
+		t.Fatalf("missing serverInfo/protocol/resources capability in initialize: %s", initRec.Body.String())
 	}
 
-	// 4. MCP notifications/initialized -> 202 Accepted
+	// 5. resources/list and resources/read for MCP App ui://pearl-observer/live-audit.html
+	resList := postMCP(t, h, `{"jsonrpc":"2.0","id":11,"method":"resources/list"}`)
+	if resList.Code != http.StatusOK || !strings.Contains(resList.Body.String(), LiveAuditResourceURI) || !strings.Contains(resList.Body.String(), MCPAppMIMEType) {
+		t.Fatalf("resources/list failed: %s", resList.Body.String())
+	}
+	resRead := postMCP(t, h, `{"jsonrpc":"2.0","id":12,"method":"resources/read","params":{"uri":"ui://pearl-observer/live-audit.html"}}`)
+	if resRead.Code != http.StatusOK || !strings.Contains(resRead.Body.String(), MCPAppMIMEType) || !strings.Contains(resRead.Body.String(), `#e5b8b8`) {
+		t.Fatalf("resources/read failed: %s", resRead.Body.String())
+	}
+
+	// 6. MCP notifications/initialized -> 202 Accepted
 	notifRec := postMCP(t, h, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
 	if notifRec.Code != http.StatusAccepted {
 		t.Fatalf("expected 202 for notification, got %d", notifRec.Code)
 	}
 
-	// 5. MCP tools/list -> exposes all 3 required tools
+	// 7. MCP tools/list -> exposes all 3 required tools + _meta.ui.resourceUri on get_live_audit
 	listRec := postMCP(t, h, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	if !strings.Contains(listRec.Body.String(), `"resourceUri":"ui://pearl-observer/live-audit.html"`) {
+		t.Fatalf("tools/list missing _meta.ui.resourceUri: %s", listRec.Body.String())
+	}
 	var listResp struct {
 		Result struct {
 			Tools []struct {

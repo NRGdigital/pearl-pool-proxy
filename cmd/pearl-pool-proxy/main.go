@@ -60,6 +60,11 @@ func main() {
 		go poller.Run(ctx)
 	}
 
+	if !cfg.DisableObserverPoll {
+		tracker := audit.NewChainTracker(cfg.ObserverAPIBase, cfg.ExpectedWallet, 60*time.Second, state, logger)
+		go tracker.Run(ctx)
+	}
+
 	mcpServer := mcp.NewServer(cfg, state, wd, logger)
 	apiAddr, err := mcpServer.Start(ctx)
 	if err != nil {

@@ -2,6 +2,7 @@
 /pearl-pool-proxy
 /pearl-pool-proxy.exe
 *.exe
+*.exe~
 *.out
 *.test
 

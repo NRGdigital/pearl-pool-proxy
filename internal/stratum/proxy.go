@@ -101,6 +101,7 @@ func (p *Proxy) acceptLoop(ctx context.Context, ln net.Listener) {
 
 type jobEntry struct {
 	id         string
+	height     int64
 	difficulty float64
 	work       *big.Int
 	createdAt  time.Time
@@ -110,6 +111,7 @@ type jobEntry struct {
 type pendingSubmit struct {
 	sentAt     time.Time
 	jobID      string
+	height     int64
 	difficulty float64
 	work       *big.Int
 }
@@ -455,14 +457,22 @@ func (s *session) registerJob(info NotifyInfo) bool {
 	}
 
 	if existing, ok := s.jobs[info.JobID]; ok {
+		if info.Height > 0 {
+			existing.height = info.Height
+		}
 		existing.difficulty = diff
 		existing.work = work
 		existing.createdAt = now
 		return isClean
 	}
 
+	jobHeight := info.Height
+	if jobHeight == 0 {
+		jobHeight = s.lastHeight
+	}
 	s.jobs[info.JobID] = &jobEntry{
 		id:         info.JobID,
+		height:     jobHeight,
 		difficulty: diff,
 		work:       work,
 		createdAt:  now,
@@ -507,6 +517,7 @@ func (s *session) checkAndTrackSubmit(reqID json.RawMessage, sub SubmitInfo) (su
 		s.pending[key] = pendingSubmit{
 			sentAt:     time.Now(),
 			jobID:      sub.JobID,
+			height:     job.height,
 			difficulty: diff,
 			work:       work,
 		}
@@ -528,4 +539,24 @@ func (s *session) handleUpstreamResponse(idKey string, msg *Message) {
 	rtt := time.Since(pend.sentAt)
 	accepted := IsAcceptedResponse(msg)
 	s.proxy.state.RecordShareAck(accepted, rtt, pend.difficulty, pend.work)
+	if accepted {
+		netDiff := s.proxy.state.NetworkDifficulty()
+		blockHash := extractBlockHashFromResult(msg.Result)
+		if (netDiff > 0 && pend.difficulty >= netDiff) || blockHash != "" {
+			s.proxy.state.RecordPearlWon(pend.height, blockHash, pend.jobID, "share_target", pend.difficulty, time.Now().UTC())
+		}
+	}
+}
+
+func extractBlockHashFromResult(raw json.RawMessage) string {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return ""
+	}
+	for _, k := range []string{"block_hash", "blockhash", "pearl_hash", "hash"} {
+		if h, ok := obj[k].(string); ok && len(strings.TrimSpace(h)) == 64 {
+			return strings.ToLower(strings.TrimSpace(h))
+		}
+	}
+	return ""
 }
