@@ -321,9 +321,94 @@ func (s *Server) handleToolCall(ctx context.Context, w http.ResponseWriter, req 
 	}
 
 	switch params.Name {
-	case "get_live_audit":
+	case "check_audit_status", "get_live_audit":
 		snap := s.state.LiveSnapshot(time.Now().UTC())
 		writeToolSuccess(w, req.ID, snap)
+
+	case "get_audit_report":
+		args := struct {
+			ForcePreview bool `json:"force_preview"`
+		}{}
+		if len(params.Arguments) > 0 {
+			if err := json.Unmarshal(params.Arguments, &args); err != nil {
+				writeRPCError(w, http.StatusOK, req.ID, -32602, "Invalid get_audit_report arguments", err.Error())
+				return
+			}
+		}
+		now := time.Now().UTC()
+		snap := s.state.LiveSnapshot(now)
+		reportReady := snap.Verdict.BaselineReady
+		if !reportReady && !args.ForcePreview {
+			rem := audit.FormatDurationShort(snap.Verdict.EstimatedRemainingSec)
+			if rem == "0s" && snap.Stratum.SharesAccepted < int64(snap.Verdict.MinBaselineShares) {
+				rem = fmt.Sprintf("until %d/%d shares", snap.Stratum.SharesAccepted, snap.Verdict.MinBaselineShares)
+			}
+			msg := fmt.Sprintf(
+				"Baseline not yet complete (%s active / %ds min, %d / %d shares, %.1f%% complete). Estimated remaining: %s. Re-check later or pass {\"force_preview\": true} to preview early telemetry.",
+				audit.FormatDurationShort(snap.ActiveMiningSec),
+				snap.Verdict.MinBaselineSec,
+				snap.Stratum.SharesAccepted,
+				snap.Verdict.MinBaselineShares,
+				snap.Verdict.ProgressPct,
+				rem,
+			)
+			writeToolSuccess(w, req.ID, map[string]any{
+				"report_ready":            false,
+				"preview_mode":            false,
+				"message":                 msg,
+				"status":                  snap.Status,
+				"proxy_version":           snap.ProxyVersion,
+				"started_at":              snap.StartedAt,
+				"captured_at":             snap.CapturedAt,
+				"uptime_sec":              snap.UptimeSec,
+				"active_mining_sec":       snap.ActiveMiningSec,
+				"active_sessions":         snap.ActiveSessions,
+				"pool":                    snap.Pool,
+				"miner":                   snap.Miner,
+				"stratum":                 snap.Stratum,
+				"hashrate_reconciliation": snap.HashrateReconciliation,
+				"devfee_watchdog":         snap.DevFeeWatchdog,
+				"devfee_destinations":     snap.DevFeeDestinations,
+				"proxy_value_saved":       snap.ProxyValueSaved,
+				"verdict":                 snap.Verdict,
+				"auto_report":             snap.AutoReport,
+				"miner_latest_api":        snap.MinerLatestAPI,
+				"timeseries":              snap.Timeseries,
+				"pearls_won":              snap.PearlsWon,
+				"links":                   snap.Links,
+			})
+			return
+		}
+		receipt, err := s.state.BuildReceipt(now)
+		if err != nil {
+			writeToolError(w, req.ID, map[string]any{"error": err.Error()})
+			return
+		}
+		writeToolSuccess(w, req.ID, map[string]any{
+			"report_ready":            reportReady,
+			"preview_mode":            !reportReady && args.ForcePreview,
+			"status":                  snap.Status,
+			"proxy_version":           snap.ProxyVersion,
+			"started_at":              snap.StartedAt,
+			"captured_at":             snap.CapturedAt,
+			"uptime_sec":              snap.UptimeSec,
+			"active_mining_sec":       snap.ActiveMiningSec,
+			"active_sessions":         snap.ActiveSessions,
+			"pool":                    snap.Pool,
+			"miner":                   snap.Miner,
+			"stratum":                 snap.Stratum,
+			"hashrate_reconciliation": snap.HashrateReconciliation,
+			"devfee_watchdog":         snap.DevFeeWatchdog,
+			"devfee_destinations":     snap.DevFeeDestinations,
+			"proxy_value_saved":       snap.ProxyValueSaved,
+			"verdict":                 snap.Verdict,
+			"auto_report":             snap.AutoReport,
+			"miner_latest_api":        snap.MinerLatestAPI,
+			"timeseries":              snap.Timeseries,
+			"pearls_won":              snap.PearlsWon,
+			"links":                   snap.Links,
+			"receipt":                 receipt,
+		})
 
 	case "check_devfee_bypass":
 		args := struct {
@@ -348,7 +433,9 @@ func (s *Server) handleToolCall(ctx context.Context, w http.ResponseWriter, req 
 		if active == nil {
 			active = []watchdog.SocketRecord{}
 		}
-		stats := s.state.WatchdogSnapshot(time.Now().UTC())
+		now := time.Now().UTC()
+		snap := s.state.LiveSnapshot(now)
+		stats := snap.DevFeeWatchdog
 		verdict := "clean"
 		if len(active) > 0 || stats.BypassEventsCount > 0 {
 			verdict = "bypass_detected"
@@ -359,6 +446,7 @@ func (s *Server) handleToolCall(ctx context.Context, w http.ResponseWriter, req 
 			"proxy_port":            s.cfg.ListenPort,
 			"active_bypass_sockets": active,
 			"watchdog_stats":        stats,
+			"devfee_destinations":   snap.DevFeeDestinations,
 		}
 		if scanErr != "" {
 			payload["scan_error"] = scanErr
@@ -398,8 +486,23 @@ func (s *Server) handleToolCall(ctx context.Context, w http.ResponseWriter, req 
 func toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
-			"name":        "get_live_audit",
-			"description": "Return the live Pearl Pool Proxy auditing snapshot: Stratum share metrics, local stale/duplicate drops, pool ack RTT (min/avg/max/p95 ms), 1-minute rolling timeseries, won pearls, wallet-switch alerts, 3-way hashrate reconciliation, devfee bypass summary, and clickable pearl.observer deep links.",
+			"name":        "check_audit_status",
+			"description": "Return live Pearl Pool Proxy telemetry, statistical baseline readiness (progress_pct, estimated_remaining_sec), local stale/duplicate protection savings (proxy_value_saved), current devfee_destinations, and 95% Poisson CI verdict without rendering a dashboard widget.",
+			"annotations": map[string]any{
+				"readOnlyHint":    true,
+				"destructiveHint": false,
+				"idempotentHint":  true,
+				"openWorldHint":   false,
+			},
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			"name":        "get_audit_report",
+			"description": "Return the full Pearl Pool Proxy audit report, signed pearl.audit.v1 receipt, statistical Poisson verdict, devfee stratum table, and interactive MCP App dashboard once baseline is ready (or when force_preview is true).",
 			"annotations": map[string]any{
 				"readOnlyHint":    true,
 				"destructiveHint": false,
@@ -413,6 +516,27 @@ func toolDefinitions() []map[string]any {
 				"ui/resourceUri": LiveAuditResourceURI,
 			},
 			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"force_preview": map[string]any{
+						"type":        "boolean",
+						"description": "If true, render the full report & dashboard preview even before min-baseline thresholds are reached.",
+						"default":     false,
+					},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			"name":        "get_live_audit",
+			"description": "Alias for check_audit_status (no dashboard widget). Prefer check_audit_status while collecting baseline and get_audit_report after baseline completion.",
+			"annotations": map[string]any{
+				"readOnlyHint":    true,
+				"destructiveHint": false,
+				"idempotentHint":  true,
+				"openWorldHint":   false,
+			},
+			"inputSchema": map[string]any{
 				"type":                 "object",
 				"properties":           map[string]any{},
 				"additionalProperties": false,
@@ -420,7 +544,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "check_devfee_bypass",
-			"description": "Run an immediate cross-platform OS socket scan (netstat/tasklist on Windows, ss -tnp on Linux) for the monitored miner process and return all outbound TCP sockets bypassing the local proxy port alongside cumulative hidden devfee diversion stats.",
+			"description": "Run an immediate cross-platform OS socket scan (netstat/tasklist on Windows, ss -tnp on Linux) for the monitored miner process and return all outbound TCP sockets bypassing the local proxy port alongside verified vs unverified devfee_destinations.",
 			"annotations": map[string]any{
 				"readOnlyHint":    true,
 				"destructiveHint": false,

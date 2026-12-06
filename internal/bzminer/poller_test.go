@@ -34,7 +34,7 @@ func TestPollerSnapshotPrimaryAndStatusFallback(t *testing.T) {
 
 		cfg, _ := config.Parse([]string{"--no-watchdog", "--bzminer-url", srv.URL})
 		state := audit.NewState(cfg)
-		p := NewPoller(srv.URL, "", time.Second, state, nil)
+		p := NewPoller(srv.URL, nil, time.Second, state, nil)
 		sample, err := p.FetchOnce(context.Background())
 		if err != nil {
 			t.Fatalf("FetchOnce: %v", err)
@@ -69,7 +69,7 @@ func TestPollerSnapshotPrimaryAndStatusFallback(t *testing.T) {
 
 		cfg, _ := config.Parse([]string{"--no-watchdog", "--bzminer-url", srv.URL})
 		state := audit.NewState(cfg)
-		p := NewPoller(srv.URL, "", time.Second, state, nil)
+		p := NewPoller(srv.URL, nil, time.Second, state, nil)
 		sample, err := p.FetchOnce(context.Background())
 		if err != nil {
 			t.Fatalf("FetchOnce fallback: %v", err)
@@ -109,7 +109,7 @@ func TestPollerSnapshotPrimaryAndStatusFallback(t *testing.T) {
 
 		cfg, _ := config.Parse([]string{"--no-watchdog", "--bzminer-url", srv.URL})
 		state := audit.NewState(cfg)
-		p := NewPoller(srv.URL, "", time.Second, state, nil)
+		p := NewPoller(srv.URL, nil, time.Second, state, nil)
 		sample, err := p.FetchOnce(context.Background())
 		if err != nil {
 			t.Fatalf("FetchOnce merge: %v", err)
@@ -124,6 +124,47 @@ func TestPollerSnapshotPrimaryAndStatusFallback(t *testing.T) {
 		}
 		if snap.MinerLatestAPI == nil || snap.MinerLatestAPI.PowerWatts != 72.4 || snap.MinerLatestAPI.AverageLatencyMS != 348.0 {
 			t.Fatalf("expected power=72.4 and latency=348 in MinerLatestAPI, got %+v", snap.MinerLatestAPI)
+		}
+	})
+
+	t.Run("gpupool_auto_discovery_and_worker_matching", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"coin": "prl",
+				"hashrate5m": 42000000000000.0,
+				"workers": [
+					{"name": "otherRig", "hashrate5m": 12000000000000.0},
+					{"name": "rig01", "hashrate5m": 30000000000000.0}
+				]
+			}`))
+		}))
+		defer srv.Close()
+
+		cfg, _ := config.Parse([]string{"--no-watchdog", "--upstream", "stratum+tcp://prl.gpupool.org:3336", "--wallet", config.DefaultWallet})
+		cands := cfg.PoolAPICandidates()
+		if len(cands) < 2 || cands[0] != "https://prl.gpupool.org/prlpool/api/v1/prl/miners/"+config.DefaultWallet {
+			t.Fatalf("unexpected GPUpool auto-discovered candidates: %v", cands)
+		}
+		cfgNonGPUpool, _ := config.Parse([]string{"--no-watchdog", "--upstream", "stratum+tcp://prl.herominers.com:1147"})
+		if nonCands := cfgNonGPUpool.PoolAPICandidates(); len(nonCands) != 0 {
+			t.Fatalf("expected no auto pool candidates for non-gpupool host, got %v", nonCands)
+		}
+
+		state := audit.NewState(cfg)
+		state.RecordWorker("rig01")
+		p := NewPoller("", []string{"http://127.0.0.1:1/dead", srv.URL}, time.Second, state, nil)
+		sample, err := p.FetchPoolOnce(context.Background())
+		if err != nil {
+			t.Fatalf("FetchPoolOnce: %v", err)
+		}
+		if sample.HashrateHS != 30000000000000.0 {
+			t.Fatalf("expected worker rig01 hashrate 30T, got %v", sample.HashrateHS)
+		}
+		state.RecordPoolAPISample(sample)
+		snap := state.LiveSnapshot(time.Now().UTC())
+		if snap.HashrateReconciliation.PoolReportedHS == nil || *snap.HashrateReconciliation.PoolReportedHS != 30000000000000.0 {
+			t.Fatalf("expected pool_reported_hs=30T in snapshot, got %+v", snap.HashrateReconciliation)
 		}
 	})
 }

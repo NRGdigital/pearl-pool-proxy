@@ -104,40 +104,66 @@ func TestMCPEndpointsAndTools(t *testing.T) {
 		t.Fatalf("expected 202 for notification, got %d", notifRec.Code)
 	}
 
-	// 7. MCP tools/list -> exposes all 3 required tools + _meta.ui.resourceUri on get_live_audit
+	// 7. MCP tools/list -> check_audit_status & get_live_audit carry NO UI widget; get_audit_report carries _meta.ui.resourceUri
 	listRec := postMCP(t, h, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	if !strings.Contains(listRec.Body.String(), `"resourceUri":"ui://pearl-observer/live-audit.html"`) {
-		t.Fatalf("tools/list missing _meta.ui.resourceUri: %s", listRec.Body.String())
+		t.Fatalf("tools/list missing _meta.ui.resourceUri on get_audit_report: %s", listRec.Body.String())
 	}
 	var listResp struct {
 		Result struct {
 			Tools []struct {
-				Name string `json:"name"`
+				Name string         `json:"name"`
+				Meta map[string]any `json:"_meta"`
 			} `json:"tools"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	names := make(map[string]bool)
+	toolMeta := make(map[string]map[string]any)
 	for _, tool := range listResp.Result.Tools {
-		names[tool.Name] = true
+		toolMeta[tool.Name] = tool.Meta
 	}
-	for _, want := range []string{"get_live_audit", "check_devfee_bypass", "submit_audit_receipt"} {
-		if !names[want] {
+	for _, want := range []string{"check_audit_status", "get_audit_report", "get_live_audit", "check_devfee_bypass", "submit_audit_receipt"} {
+		if _, ok := toolMeta[want]; !ok {
 			t.Fatalf("tools/list missing %q; got %+v", want, listResp.Result.Tools)
 		}
 	}
-
-	// 6. tools/call: get_live_audit
-	liveCall := postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_live_audit","arguments":{}}}`)
-	if liveCall.Code != http.StatusOK || !strings.Contains(liveCall.Body.String(), `"hashrate_reconciliation"`) {
-		t.Fatalf("get_live_audit failed: %s", liveCall.Body.String())
+	if toolMeta["check_audit_status"] != nil || toolMeta["get_live_audit"] != nil {
+		t.Fatalf("expected check_audit_status and get_live_audit to omit _meta.ui so premature charts never render; got status=%+v alias=%+v", toolMeta["check_audit_status"], toolMeta["get_live_audit"])
+	}
+	if toolMeta["get_audit_report"] == nil {
+		t.Fatalf("expected _meta.ui on get_audit_report")
 	}
 
-	// 7. tools/call: check_devfee_bypass
+	// 8. tools/call: check_audit_status (baseline pending) & get_live_audit alias
+	statusCall := postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"check_audit_status","arguments":{}}}`)
+	if statusCall.Code != http.StatusOK || !strings.Contains(statusCall.Body.String(), `"collecting_baseline"`) || !strings.Contains(statusCall.Body.String(), `"proxy_value_saved"`) {
+		t.Fatalf("check_audit_status failed: %s", statusCall.Body.String())
+	}
+	liveCall := postMCP(t, h, `{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"get_live_audit","arguments":{}}}`)
+	if liveCall.Code != http.StatusOK || !strings.Contains(liveCall.Body.String(), `"hashrate_reconciliation"`) {
+		t.Fatalf("get_live_audit alias failed: %s", liveCall.Body.String())
+	}
+
+	// 9. tools/call: get_audit_report before baseline -> report_ready:false; force_preview:true -> returns receipt
+	reportPending := postMCP(t, h, `{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"get_audit_report","arguments":{}}}`)
+	if reportPending.Code != http.StatusOK || !strings.Contains(reportPending.Body.String(), `"report_ready":false`) {
+		t.Fatalf("expected report_ready:false before baseline, got: %s", reportPending.Body.String())
+	}
+	reportPreview := postMCP(t, h, `{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"get_audit_report","arguments":{"force_preview":true}}}`)
+	if reportPreview.Code != http.StatusOK || !strings.Contains(reportPreview.Body.String(), `"preview_mode":true`) || !strings.Contains(reportPreview.Body.String(), `"receipt_sha256"`) {
+		t.Fatalf("expected force_preview receipt in get_audit_report, got: %s", reportPreview.Body.String())
+	}
+
+	// 10. UI App HTML sanity (zero external CDN, calm verdict badge, Proxy Value Saved, devfee table)
+	if !strings.Contains(LiveAuditAppHTML, "Proxy Value Saved") || !strings.Contains(LiveAuditAppHTML, "WITHIN LUCK RANGE") || !strings.Contains(LiveAuditAppHTML, "destTableBody") || strings.Contains(LiveAuditAppHTML, "https://cdn") {
+		t.Fatalf("LiveAuditAppHTML missing upgraded sections or uses external CDN")
+	}
+
+	// 11. tools/call: check_devfee_bypass
 	bypassCall := postMCP(t, h, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"check_devfee_bypass","arguments":{"scan_now":true}}}`)
-	if bypassCall.Code != http.StatusOK || !strings.Contains(bypassCall.Body.String(), `"bypass_detected"`) || !strings.Contains(bypassCall.Body.String(), `198.51.100.77:4444`) {
+	if bypassCall.Code != http.StatusOK || !strings.Contains(bypassCall.Body.String(), `"bypass_detected"`) || !strings.Contains(bypassCall.Body.String(), `198.51.100.77:4444`) || !strings.Contains(bypassCall.Body.String(), `"unverified_external"`) {
 		t.Fatalf("check_devfee_bypass failed: %s", bypassCall.Body.String())
 	}
 

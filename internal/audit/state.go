@@ -107,6 +107,10 @@ type LiveSnapshot struct {
 	Stratum                StratumStats           `json:"stratum"`
 	HashrateReconciliation HashrateReconciliation `json:"hashrate_reconciliation"`
 	DevFeeWatchdog         WatchdogStats          `json:"devfee_watchdog"`
+	DevFeeDestinations     []DevFeeDestination    `json:"devfee_destinations"`
+	ProxyValueSaved        ProxyValueSaved        `json:"proxy_value_saved"`
+	Verdict                AuditVerdict           `json:"verdict"`
+	AutoReport             AutoReportStatus       `json:"auto_report"`
 	MinerLatestAPI         *MinerLatestAPI        `json:"miner_latest_api,omitempty"`
 	Timeseries             []TimeseriesPoint      `json:"timeseries"`
 	PearlsWon              []PearlWon             `json:"pearls_won"`
@@ -251,6 +255,13 @@ type State struct {
 	// Optional pool API aggregation
 	poolAPISamples int64
 	poolHashSumHS  float64
+	poolLatestHS   float64
+
+	// Periodic auto-report tracking
+	autoReportCount   int64
+	autoReportLastAt  int64
+	autoReportLastID  string
+	autoReportLastErr string
 
 	// OS socket watchdog aggregation
 	watchdogOS       string
@@ -406,6 +417,13 @@ func (s *State) RecordWorker(worker string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.workerName = worker
+}
+
+// WorkerName returns the currently observed authorized worker name.
+func (s *State) WorkerName() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.workerName
 }
 
 // RecordNotify records a mining.notify broadcast from the upstream pool.
@@ -647,6 +665,30 @@ func (s *State) RecordPoolAPISample(sample PoolAPISample) {
 	defer s.mu.Unlock()
 	s.poolAPISamples++
 	s.poolHashSumHS += sample.HashrateHS
+	s.poolLatestHS = sample.HashrateHS
+}
+
+// RecordAutoReport records the outcome of a periodic pearl.audit.v1 checkpoint upload attempt.
+func (s *State) RecordAutoReport(ts time.Time, res *SubmitResult, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil {
+		s.autoReportLastErr = err.Error()
+		return
+	}
+	if res == nil {
+		return
+	}
+	if res.Submitted {
+		s.autoReportCount++
+		s.autoReportLastAt = ts.UTC().Unix()
+		s.autoReportLastID = res.ReceiptID
+		s.autoReportLastErr = ""
+		return
+	}
+	if res.SubmitError != "" {
+		s.autoReportLastErr = res.SubmitError
+	}
 }
 
 // RecordWatchdogPoll records the outcome of one OS socket scan.
@@ -729,7 +771,18 @@ func (s *State) LiveSnapshot(now time.Time) LiveSnapshot {
 	activeSec := s.activeMiningSecondsLocked(nowUTC)
 	denom := s.effectiveMiningSecondsLocked(nowUTC)
 
-	pool, miner, stratumStats, recon, wd := s.buildCoreLocked(denom)
+	pool, miner, stratumStats, recon, wd, devfeeDests := s.buildCoreWithDevFeeLocked(denom)
+	valueSaved := s.buildProxyValueSavedLocked(stratumStats)
+	verdict := ComputeVerdict(s.cfg, activeSec, stratumStats.SharesAccepted, recon.ProxyVerifiedHS, recon.MinerReportedHS, recon.PoolReportedHS)
+	autoReport := AutoReportStatus{
+		Enabled:              !s.cfg.DisableAutoReport && strings.TrimSpace(s.cfg.ReportURL) != "",
+		ReportURL:            s.cfg.ReportURL,
+		ReportIntervalSec:    int64(s.cfg.ReportInterval.Seconds()),
+		CheckpointsSubmitted: s.autoReportCount,
+		LastSubmittedAt:      s.autoReportLastAt,
+		LastReceiptID:        s.autoReportLastID,
+		LastError:            s.autoReportLastErr,
+	}
 
 	var latestAPI *MinerLatestAPI
 	if s.minerLatest != nil {
@@ -762,6 +815,10 @@ func (s *State) LiveSnapshot(now time.Time) LiveSnapshot {
 		Stratum:                stratumStats,
 		HashrateReconciliation: recon,
 		DevFeeWatchdog:         wd,
+		DevFeeDestinations:     devfeeDests,
+		ProxyValueSaved:        valueSaved,
+		Verdict:                verdict,
+		AutoReport:             autoReport,
 		MinerLatestAPI:         latestAPI,
 		Timeseries:             s.buildTimeseriesLocked(nowUTC),
 		PearlsWon:              s.buildPearlsWonLocked(),
@@ -888,6 +945,55 @@ func (s *State) effectiveMiningSecondsLocked(nowUTC time.Time) float64 {
 	return elapsed
 }
 
+func (s *State) buildCoreWithDevFeeLocked(elapsedSec float64) (PoolInfo, MinerInfo, StratumStats, HashrateReconciliation, WatchdogStats, []DevFeeDestination) {
+	pool, miner, stratumStats, recon, wd := s.buildCoreLocked(elapsedSec)
+	devfeeDests := s.buildDevFeeDestinationsLocked(elapsedSec, miner.SoftwareName)
+	return pool, miner, stratumStats, recon, wd, devfeeDests
+}
+
+func (s *State) buildProxyValueSavedLocked(st StratumStats) ProxyValueSaved {
+	prevented := st.SharesDroppedStaleLocal + st.SharesDroppedDuplicateLoc
+	pct := 0.0
+	if st.SharesSubmittedToProxy > 0 && prevented > 0 {
+		pct = round4((float64(prevented) / float64(st.SharesSubmittedToProxy)) * 100.0)
+	}
+	return ProxyValueSaved{
+		StalesDroppedLocal:     st.SharesDroppedStaleLocal,
+		DuplicatesDroppedLocal: st.SharesDroppedDuplicateLoc,
+		TotalRejectsPrevented:  prevented,
+		PreventedPctOfSubmits:  pct,
+	}
+}
+
+func (s *State) buildDevFeeDestinationsLocked(elapsedSec float64, swName string) []DevFeeDestination {
+	out := make([]DevFeeDestination, 0, len(s.bypassDests))
+	for _, d := range s.bypassDests {
+		pct := 0.0
+		if elapsedSec > 0 && d.ObservedSec > 0 {
+			pct = (d.ObservedSec / elapsedSec) * 100.0
+			if pct > 100 {
+				pct = 100
+			}
+		}
+		out = append(out, DevFeeDestination{
+			RemoteAddr:     d.RemoteAddr,
+			ObservedSec:    round4(d.ObservedSec),
+			PctOfActive:    round4(pct),
+			Classification: ClassifyDevFeeDestination(swName, d.RemoteAddr),
+			FirstSeen:      d.FirstSeen,
+			LastSeen:       d.LastSeen,
+			Hits:           d.Hits,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ObservedSec != out[j].ObservedSec {
+			return out[i].ObservedSec > out[j].ObservedSec
+		}
+		return out[i].RemoteAddr < out[j].RemoteAddr
+	})
+	return out
+}
+
 func (s *State) buildCoreLocked(elapsedSec float64) (PoolInfo, MinerInfo, StratumStats, HashrateReconciliation, WatchdogStats) {
 	pool := PoolInfo{
 		URL:              s.cfg.UpstreamURL,
@@ -992,7 +1098,10 @@ func (s *State) buildCoreLocked(elapsedSec float64) (PoolInfo, MinerInfo, Stratu
 			recon.MinerInflationPct = &infl
 		}
 	}
-	if s.poolAPISamples > 0 {
+	if s.poolLatestHS > 0 {
+		latestPool := round4(s.poolLatestHS)
+		recon.PoolReportedHS = &latestPool
+	} else if s.poolAPISamples > 0 {
 		avgPool := round4(s.poolHashSumHS / float64(s.poolAPISamples))
 		recon.PoolReportedHS = &avgPool
 	}

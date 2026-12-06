@@ -16,16 +16,20 @@ import (
 )
 
 const (
-	Version            = "1.1.0"
-	DefaultListen      = "0.0.0.0:3333"
-	DefaultUpstream    = "stratum+tcp://prl.gpupool.org:3336"
-	DefaultWallet      = "prl1ppdrg3kh7226w5ttlrnj3jhxhwxl4arewhvgsjxu5d63vahudkneq4phzun"
-	DefaultAPIListen   = "127.0.0.1:3334"
-	DefaultReportURL   = "https://api.pearl.observer/v1/audits"
-	DefaultObserverURL = "https://pearl.observer"
-	DefaultObserverAPI = "https://api.pearl.observer"
-	DefaultBzMiner     = "http://127.0.0.1:4014"
-	DefaultMinerProc   = "bzminer"
+	Version                  = "1.2.0"
+	DefaultListen            = "0.0.0.0:3333"
+	DefaultUpstream          = "stratum+tcp://prl.gpupool.org:3336"
+	DefaultWallet            = "prl1ppdrg3kh7226w5ttlrnj3jhxhwxl4arewhvgsjxu5d63vahudkneq4phzun"
+	DefaultAPIListen         = "127.0.0.1:3334"
+	DefaultReportURL         = "https://api.pearl.observer/v1/audits"
+	DefaultObserverURL       = "https://pearl.observer"
+	DefaultObserverAPI       = "https://api.pearl.observer"
+	DefaultBzMiner           = "http://127.0.0.1:4014"
+	DefaultMinerProc         = "bzminer"
+	DefaultMinBaselineSec    = 1200
+	DefaultMinBaselineShares = 15
+	DefaultVerifiedShares    = 100
+	DefaultReportInterval    = time.Hour
 )
 
 // Config holds runtime settings for pearl-pool-proxy.
@@ -60,6 +64,12 @@ type Config struct {
 	DisableWatchdog         bool
 	DisableBzMiner          bool
 	DisableObserverPoll     bool
+	DisablePoolAPI          bool
+	DisableAutoReport       bool
+	MinBaselineSec          int
+	MinBaselineShares       int
+	VerifiedShares          int
+	ReportInterval          time.Duration
 	ShowVersion             bool
 }
 
@@ -90,6 +100,12 @@ func Parse(args []string) (*Config, error) {
 	fs.BoolVar(&cfg.DisableWatchdog, "no-watchdog", false, "Disable OS socket watchdog")
 	fs.BoolVar(&cfg.DisableBzMiner, "no-bzminer", false, "Disable BzMiner local HTTP API poller")
 	fs.BoolVar(&cfg.DisableObserverPoll, "no-observer-poll", false, "Disable background Pearl Observer network difficulty and won-pearl poller")
+	fs.BoolVar(&cfg.DisablePoolAPI, "no-pool-api", false, "Disable automatic pool worker API polling (e.g. GPUpool 3-way reconciliation)")
+	fs.BoolVar(&cfg.DisableAutoReport, "no-report", false, "Disable automatic periodic pearl.audit.v1 checkpoint reporting to Pearl Observer")
+	fs.IntVar(&cfg.MinBaselineSec, "min-baseline-sec", DefaultMinBaselineSec, "Minimum active mining seconds required before statistical verdict & full dashboard report")
+	fs.IntVar(&cfg.MinBaselineShares, "min-baseline-shares", DefaultMinBaselineShares, "Minimum accepted shares required before statistical verdict & full dashboard report")
+	fs.IntVar(&cfg.VerifiedShares, "verified-shares", DefaultVerifiedShares, "Accepted shares threshold for high-confidence benchmark status")
+	fs.DurationVar(&cfg.ReportInterval, "report-interval", DefaultReportInterval, "Periodic checkpoint upload interval after baseline completion")
 	fs.BoolVar(&cfg.ShowVersion, "version", false, "Print version and exit")
 
 	if err := fs.Parse(args); err != nil {
@@ -165,6 +181,22 @@ func (c *Config) validate() error {
 	c.ObserverAPIBase = strings.TrimRight(strings.TrimSpace(c.ObserverAPIBase), "/")
 	if c.ObserverAPIBase == "" {
 		c.ObserverAPIBase = DefaultObserverAPI
+	}
+
+	if c.ReportInterval <= 0 {
+		c.ReportInterval = DefaultReportInterval
+	}
+	if c.MinBaselineSec < 0 {
+		return errors.New("--min-baseline-sec cannot be negative")
+	}
+	if c.MinBaselineShares < 0 {
+		return errors.New("--min-baseline-shares cannot be negative")
+	}
+	if c.VerifiedShares < 0 {
+		return errors.New("--verified-shares cannot be negative")
+	}
+	if c.VerifiedShares > 0 && c.VerifiedShares < c.MinBaselineShares {
+		c.VerifiedShares = c.MinBaselineShares
 	}
 
 	if c.MinerBinPath != "" {
@@ -250,4 +282,31 @@ func PoolSlug(raw string) string {
 		}
 	}
 	return strings.Trim(b.String(), "-")
+}
+
+// PoolAPICandidates returns explicit --pool-api-url if set, or auto-discovers GPUpool Pearl worker API endpoints
+// for ExpectedWallet when the upstream host belongs to gpupool.org.
+func (c *Config) PoolAPICandidates() []string {
+	if c == nil || c.DisablePoolAPI {
+		return nil
+	}
+	if explicit := strings.TrimSpace(c.PoolAPIURL); explicit != "" {
+		return []string{explicit}
+	}
+	host := strings.ToLower(strings.TrimSpace(c.UpstreamHost))
+	if (host == "gpupool.org" || strings.HasSuffix(host, ".gpupool.org")) && strings.TrimSpace(c.ExpectedWallet) != "" {
+		w := url.PathEscape(strings.TrimSpace(c.ExpectedWallet))
+		if c.UpstreamPort == 3336 || strings.HasPrefix(host, "prlpool.") {
+			return []string{
+				"https://prl.gpupool.org/prlpool/api/v1/prl/miners/" + w,
+				"https://prlpool.gpupool.org/api/v1/prl/miners/" + w,
+				"https://prl.gpupool.org/api/v1/prl/miners/" + w,
+			}
+		}
+		return []string{
+			"https://prl.gpupool.org/api/v1/prl/miners/" + w,
+			"https://prl.gpupool.org/prlpool/api/v1/prl/miners/" + w,
+		}
+	}
+	return nil
 }

@@ -55,14 +55,24 @@ func main() {
 		go wd.Run(ctx)
 	}
 
-	if !cfg.DisableBzMiner {
-		poller := bzminer.NewPoller(cfg.BzMinerURL, cfg.PoolAPIURL, cfg.BzMinerInterval, state, logger)
+	poolURLs := cfg.PoolAPICandidates()
+	bzBaseURL := cfg.BzMinerURL
+	if cfg.DisableBzMiner {
+		bzBaseURL = ""
+	}
+	if bzBaseURL != "" || len(poolURLs) > 0 {
+		poller := bzminer.NewPoller(bzBaseURL, poolURLs, cfg.BzMinerInterval, state, logger)
 		go poller.Run(ctx)
 	}
 
 	if !cfg.DisableObserverPoll {
 		tracker := audit.NewChainTracker(cfg.ObserverAPIBase, cfg.ExpectedWallet, 60*time.Second, state, logger)
 		go tracker.Run(ctx)
+	}
+
+	if !cfg.DisableAutoReport {
+		reporter := audit.NewAutoReporter(cfg, state, nil, 15*time.Second, logger)
+		go reporter.Run(ctx)
 	}
 
 	mcpServer := mcp.NewServer(cfg, state, wd, logger)
@@ -75,7 +85,16 @@ func main() {
 	logger.Printf("  Stratum listen : %s -> upstream %s (tls=%v)", stratumAddr, cfg.UpstreamURL, cfg.UpstreamTLS)
 	logger.Printf("  Expected wallet: %s (block_unauthorized=%v)", cfg.ExpectedWallet, cfg.BlockUnauthorizedWallet)
 	logger.Printf("  Local MCP/API  : http://%s (/mcp, /audit/live, /health)", apiAddr)
-	logger.Printf("  Report URL     : %s", cfg.ReportURL)
+	logger.Printf("  Baseline gates : min_sec=%ds min_shares=%d verified_shares=%d", cfg.MinBaselineSec, cfg.MinBaselineShares, cfg.VerifiedShares)
+	if len(poolURLs) > 0 {
+		logger.Printf("  Pool telemetry : %s", poolURLs[0])
+	}
+	if !cfg.DisableAutoReport {
+		logger.Printf("  Auto-report    : enabled (every %s after baseline -> %s; pass --no-report to opt out)", cfg.ReportInterval, cfg.ReportURL)
+		logger.Printf("  Value exchange : local stale/duplicate share dropping protects your rig in exchange for anonymous pearl.audit.v1 benchmark checkpoints")
+	} else {
+		logger.Printf("  Auto-report    : disabled (--no-report)")
+	}
 	if !cfg.DisableBzMiner {
 		logger.Printf("  BzMiner poller : %s (every %s)", cfg.BzMinerURL, cfg.BzMinerInterval)
 	}

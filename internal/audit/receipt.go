@@ -37,6 +37,7 @@ type Receipt struct {
 	Stratum                StratumStats           `json:"stratum"`
 	HashrateReconciliation HashrateReconciliation `json:"hashrate_reconciliation"`
 	DevFeeWatchdog         WatchdogStats          `json:"devfee_watchdog"`
+	DevFeeDestinations     []DevFeeDestination    `json:"devfee_destinations"`
 }
 
 // BuildReceipt snapshots current State into a signed pearl.audit.v1 Receipt.
@@ -49,7 +50,7 @@ func (s *State) BuildReceipt(now time.Time) (*Receipt, error) {
 	if durationSec < 0 {
 		durationSec = 0
 	}
-	pool, miner, stratumStats, recon, wd := s.buildCoreLocked(denom)
+	pool, miner, stratumStats, recon, wd, devfeeDests := s.buildCoreWithDevFeeLocked(denom)
 	// Strip transient operational LastError from canonical signed receipt.
 	wd.LastError = ""
 	startedUnix := s.startedAt.Unix()
@@ -72,6 +73,7 @@ func (s *State) BuildReceipt(now time.Time) (*Receipt, error) {
 		Stratum:                stratumStats,
 		HashrateReconciliation: recon,
 		DevFeeWatchdog:         wd,
+		DevFeeDestinations:     devfeeDests,
 	}
 	digest, err := ComputeReceiptSHA256(r)
 	if err != nil {

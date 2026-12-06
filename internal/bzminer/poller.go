@@ -19,29 +19,36 @@ import (
 // Poller periodically queries the BzMiner local HTTP API (/api/snapshot with /status merge & fallback)
 // and optionally an upstream pool HTTP API for 3-way hashrate reconciliation.
 type Poller struct {
-	baseURL    string
-	poolAPIURL string
-	interval   time.Duration
-	client     *http.Client
-	state      *audit.State
-	logger     *log.Logger
+	baseURL     string
+	poolAPIURLs []string
+	interval    time.Duration
+	client      *http.Client
+	state       *audit.State
+	logger      *log.Logger
 }
 
-// NewPoller creates a BzMiner telemetry poller.
-func NewPoller(baseURL, poolAPIURL string, interval time.Duration, state *audit.State, logger *log.Logger) *Poller {
+// NewPoller creates a BzMiner & optional pool API telemetry poller.
+func NewPoller(baseURL string, poolAPIURLs []string, interval time.Duration, state *audit.State, logger *log.Logger) *Poller {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
 	if interval <= 0 {
 		interval = 10 * time.Second
 	}
+	urls := make([]string, 0, len(poolAPIURLs))
+	for _, u := range poolAPIURLs {
+		u = strings.TrimSpace(u)
+		if u != "" {
+			urls = append(urls, u)
+		}
+	}
 	return &Poller{
-		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		poolAPIURL: strings.TrimSpace(poolAPIURL),
-		interval:   interval,
-		client:     &http.Client{Timeout: 4 * time.Second},
-		state:      state,
-		logger:     logger,
+		baseURL:     strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		poolAPIURLs: urls,
+		interval:    interval,
+		client:      &http.Client{Timeout: 4 * time.Second},
+		state:       state,
+		logger:      logger,
 	}
 }
 
@@ -69,7 +76,7 @@ func (p *Poller) pollAll(ctx context.Context) {
 			p.state.RecordBzMinerSample(sample)
 		}
 	}
-	if p.poolAPIURL != "" {
+	if len(p.poolAPIURLs) > 0 {
 		if sample, err := p.FetchPoolOnce(ctx); err == nil && sample.HashrateHS > 0 {
 			p.state.RecordPoolAPISample(sample)
 		}
@@ -161,22 +168,68 @@ func mergeSamples(primary, fallback audit.BzMinerSample) audit.BzMinerSample {
 	return out
 }
 
-// FetchPoolOnce fetches an optional pool telemetry JSON endpoint (e.g. GPUpool /api/v1/prl/miners/<addr>).
+// FetchPoolOnce fetches pool telemetry from the configured or auto-discovered pool API endpoints
+// (e.g. GPUpool /api/v1/prl/miners/<addr>), matching the active worker when available and failing gracefully.
 func (p *Poller) FetchPoolOnce(ctx context.Context) (audit.PoolAPISample, error) {
-	body, err := p.httpGet(ctx, p.poolAPIURL)
-	if err != nil {
-		return audit.PoolAPISample{}, err
+	if len(p.poolAPIURLs) == 0 {
+		return audit.PoolAPISample{}, errors.New("no pool API URL configured")
 	}
-	var raw map[string]any
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return audit.PoolAPISample{}, err
+	var lastErr error
+	worker := ""
+	if p.state != nil {
+		worker = strings.TrimSpace(p.state.WorkerName())
 	}
-	for _, k := range []string{"hashrate1h", "hashrate5m", "hashrate", "hashrate_hs", "poolHashrate"} {
-		if f, ok := toFloat(raw[k]); ok && f > 0 {
-			return audit.PoolAPISample{Timestamp: time.Now().UTC(), HashrateHS: f}, nil
+	for _, endpoint := range p.poolAPIURLs {
+		body, err := p.httpGet(ctx, endpoint)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(body, &raw); err != nil {
+			lastErr = err
+			continue
+		}
+		if hs := extractPoolHashrate(raw, worker); hs > 0 {
+			return audit.PoolAPISample{Timestamp: time.Now().UTC(), HashrateHS: hs}, nil
+		}
+		lastErr = errors.New("pool API reported 0 or no matching hashrate")
+	}
+	if lastErr == nil {
+		lastErr = errors.New("pool API unavailable")
+	}
+	return audit.PoolAPISample{}, lastErr
+}
+
+func extractPoolHashrate(raw map[string]any, worker string) float64 {
+	if raw == nil {
+		return 0
+	}
+	keys := []string{"hashrate5m", "hashrate1h", "hashrate", "hashrate_hs", "poolHashrate", "hashrate24h"}
+	if worker != "" {
+		if arr, ok := raw["workers"].([]any); ok {
+			for _, item := range arr {
+				wm, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				name, _ := wm["name"].(string)
+				if strings.EqualFold(strings.TrimSpace(name), worker) {
+					for _, k := range keys {
+						if f, ok := toFloatFlexible(wm[k]); ok && f > 0 {
+							return f
+						}
+					}
+				}
+			}
 		}
 	}
-	return audit.PoolAPISample{}, errors.New("no recognizable hashrate field in pool API response")
+	for _, k := range keys {
+		if f, ok := toFloatFlexible(raw[k]); ok && f > 0 {
+			return f
+		}
+	}
+	return 0
 }
 
 func (p *Poller) httpGet(ctx context.Context, url string) ([]byte, error) {

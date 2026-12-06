@@ -21,14 +21,12 @@ Zero third-party Go modules are permitted. Keep `go.mod` free of external `requi
 2. **Verify liveness**: `GET http://127.0.0.1:3334/health` returns `status: "ok"` and `active_sessions`.
 3. **Point miner at proxy**: configure the miner pool URL to `stratum+tcp://127.0.0.1:3333` with its HTTP API enabled on `127.0.0.1:4014` (or match `--bzminer-url`).
 4. **Inspect live telemetry via MCP** (`POST http://127.0.0.1:3334/mcp`):
-   - Call `get_live_audit` to verify:
-     - `stratum.shares_accepted > 0`
-     - `stratum.shares_dropped_stale_local` and `shares_dropped_duplicate_local`
-     - `stratum.wallet_switch_alerts` is empty (or document observed unauthorized wallets)
-     - `hashrate_reconciliation.miner_vs_proxy_ratio` is close to `1.00`
-   - Call `check_devfee_bypass` (`{"scan_now": true}`) to confirm whether the miner process has any external TCP sockets bypassing `127.0.0.1:3333`.
+   - Call `check_audit_status` first (no UI widget; safe during baseline collection) to check `verdict.baseline_ready`, `verdict.progress_pct`, `proxy_value_saved`, `devfee_destinations`, and `stratum.wallet_switch_alerts`.
+   - Once `verdict.baseline_ready == true` (or when previewing explicitly with `{"force_preview": true}`), call `get_audit_report` to surface the full statistical Poisson verdict, signed `pearl.audit.v1` receipt, and interactive dashboard (`ui://pearl-observer/live-audit.html`).
+   - Call `check_devfee_bypass` (`{"scan_now": true}`) to confirm whether outbound TCP sockets match verified devfee endpoints (`known_devfee`) vs `unverified_external`.
 5. **Save & submit signed receipt**:
-   - Use `submit_audit_receipt` with `{"dry_run": true}` to persist `audit_receipt_<id>.json` locally without uploading, or `{"dry_run": false}` to POST directly to `https://api.pearl.observer/v1/audits`.
+   - Periodic checkpoints auto-submit after baseline completion every `--report-interval` (default `1h`; pass `--no-report` to opt out).
+   - Or invoke `submit_audit_receipt` manually (`{"dry_run": true}` for local persistence, `{"dry_run": false}` to POST to `https://api.pearl.observer/v1/audits`).
 
 ## Package Layout
 
@@ -37,8 +35,8 @@ Zero third-party Go modules are permitted. Keep `go.mod` free of external `requi
 - `internal/stratum`: 4 MiB line framing, dual-dialect parser (GPUpool Pearl object + classic Stratum V1 arrays), exact Pearl work/difficulty math, stale/dup local dropping, wallet-switch alerting, RTT accounting.
 - `internal/bzminer`: `/api/snapshot` + `/status` fallback HTTP poller + optional pool API poller.
 - `internal/watchdog`: Windows (`tasklist` + `netstat -ano` + Win32 `QueryFullProcessImageNameW` / PowerShell fallback) and Linux (`ss -tnp` + `/proc/<pid>/exe`) outbound bypass & binary-attestation detector.
-- `internal/audit`: Thread-safe telemetry aggregator (`timeseries`, `pearls_won`, `links`), background `api.pearl.observer` chain/won-pearl tracker (`chain.go`), `pearl.audit.v1` canonical JSON serializer, SHA-256 verification, atomic receipt persistence, and HTTP submitter.
-- `internal/mcp`: Local HTTP server (`/health`, `/audit/live`, `/mcp` Streamable HTTP JSON-RPC 2.0 supporting MCP `2026-07-28` `server/discover` and `2025-11-25` `initialize`, plus zero-CDN MCP App `ui://pearl-observer/live-audit.html`).
+- `internal/audit`: Thread-safe telemetry aggregator (95% Poisson CI `verdict`, `proxy_value_saved`, `devfee_destinations`, `timeseries`, `pearls_won`, `links`), background `api.pearl.observer` chain/won-pearl tracker (`chain.go`), periodic checkpoint `AutoReporter` (`reporter.go`), `pearl.audit.v1` canonical JSON serializer, SHA-256 verification, atomic receipt persistence, and HTTP submitter.
+- `internal/mcp`: Local HTTP server (`/health`, `/audit/live`, `/mcp` Streamable HTTP JSON-RPC 2.0 supporting MCP `2026-07-28` `server/discover` and `2025-11-25` `initialize`, widget-free `check_audit_status` / `get_live_audit` alias + baseline-gated `get_audit_report` linked to zero-CDN MCP App `ui://pearl-observer/live-audit.html`).
 
 ## Protocol Invariants (Do Not Break)
 

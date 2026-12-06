@@ -25,15 +25,17 @@ Drop `pearl-pool-proxy` into any Windows or Linux mining rig folder, point your 
    - **Windows**: `tasklist /FO CSV /NH` + `netstat -ano -p TCP`
    - **Linux**: `ss -tnp`
    - Flags any non-local outbound TCP connection from the monitored miner process (`bzminer` by default) bypassing the proxy — even if the external devfee server uses port `3333` or `443` — tracking diversion events, total seconds, percentage, and remote `ip:port` destinations.
-6. **Signed `pearl.audit.v1` Receipts & Native Binary Attestation**
+6. **Signed `pearl.audit.v1` Receipts, Statistical Verdict & Always-On Checkpoints**
    - Automatically resolves the running miner executable's full path (native Win32 `QueryFullProcessImageNameW` with PowerShell/CIM fallback on Windows; `/proc/<pid>/exe` on Linux) and computes its SHA-256 once per PID when `--miner-bin` is omitted.
-   - Saves canonical JSON receipts to `audit_receipt_<id>.json` with deterministic `receipt_sha256` and submits them to `https://api.pearl.observer/v1/audits` (manually via MCP or automatically after `--audit-duration`).
+   - Computes exact two-sided 95% Poisson confidence bounds on `proxy_verified_hs` and requires a configurable baseline (`--min-baseline-sec 1200`, `--min-baseline-shares 15`, `--verified-shares 100`) before issuing `normal_within_luck` vs `investigate_gap` verdicts (accounting for advertised devfee + 2% job-switch overhead).
+   - Auto-polls GPUpool's public worker API when upstream host matches `*.gpupool.org` to populate `pool_reported_hs` natively for 3-way reconciliation.
+   - Classifies observed external sockets as `devfee_destinations` (`known_devfee` vs `unverified_external`), saves canonical JSON receipts (`audit_receipt_<id>.json`) with deterministic `receipt_sha256`, and uploads periodic checkpoints to `https://api.pearl.observer/v1/audits` once baseline completes (`--report-interval 1h`; `--no-report` to opt out).
 7. **Rolling Time-Series, Won-Pearl Tracking & Direct Explorer Links**
-   - Records 1-minute rolling `timeseries` buckets (`ts`, `miner_reported_hs`, `proxy_verified_hs`, `avg_rtt_ms`, `bypass_active`), tracks `pearls_won` (shares meeting network difficulty or coinbase blocks indexed for `expected_wallet` via `api.pearl.observer`), and includes clickable `pearl.observer` deep links (`pool_mining_url`, `benchmarks_url`, `wallet_url`, `pearl_url`) in `/audit/live` and `get_live_audit`.
-8. **Built-In Streamable HTTP MCP Endpoint & Interactive Dashboard (`127.0.0.1:3334`)**
+   - Records 1-minute rolling `timeseries` buckets (`ts`, `miner_reported_hs`, `proxy_verified_hs`, `avg_rtt_ms`, `bypass_active`), tracks `pearls_won` (shares meeting network difficulty or coinbase blocks indexed for `expected_wallet` via `api.pearl.observer`), and includes clickable `pearl.observer` deep links (`pool_mining_url`, `benchmarks_url`, `wallet_url`, `pearl_url`) in `/audit/live`, `check_audit_status`, and `get_audit_report`.
+8. **Built-In Streamable HTTP MCP Endpoint & Baseline-Gated MCP App (`127.0.0.1:3334`)**
    - `GET /health` — liveness & session count
-   - `GET /audit/live` — full live audit snapshot (`timeseries`, `pearls_won`, `links`)
-   - `POST /mcp` — Streamable HTTP JSON-RPC 2.0 MCP server supporting both MCP `2026-07-28` (`server/discover`) and `2025-11-25` (`initialize`), exposing `get_live_audit`, `check_devfee_bypass`, and `submit_audit_receipt`, plus a zero-CDN monochrome + rose MCP App dashboard at `ui://pearl-observer/live-audit.html` (`text/html;profile=mcp-app`).
+   - `GET /audit/live` — full live audit snapshot (`verdict`, `proxy_value_saved`, `devfee_destinations`, `timeseries`, `pearls_won`, `links`)
+   - `POST /mcp` — Streamable HTTP JSON-RPC 2.0 MCP server supporting both MCP `2026-07-28` (`server/discover`) and `2025-11-25` (`initialize`): `check_audit_status` (no widget), `get_live_audit` (no-widget alias), `get_audit_report` (linked to zero-CDN monochrome + rose MCP App `ui://pearl-observer/live-audit.html`), `check_devfee_bypass`, and `submit_audit_receipt`.
 
 ---
 
@@ -100,7 +102,13 @@ Invoke-RestMethod http://127.0.0.1:3334/audit/live
 | `--pool-api-url` | `""` | Optional pool telemetry JSON URL for 3-way hashrate comparison |
 | `--miner-proc` | `bzminer` | Process name substring tracked by OS socket watchdog |
 | `--miner-bin` | `""` | Optional miner binary path for SHA-256 attestation |
-| `--audit-duration` | `0` | Optional duration (e.g. `1h`) for scheduled receipt save & POST |
+| `--min-baseline-sec` | `1200` | Minimum active mining seconds required before statistical verdict & full dashboard report |
+| `--min-baseline-shares` | `15` | Minimum accepted shares required before statistical verdict & full dashboard report |
+| `--verified-shares` | `100` | Accepted shares threshold for `high_confidence` verdict |
+| `--report-interval` | `1h` | Periodic checkpoint upload interval after baseline completion |
+| `--no-report` | `false` | Opt out of automatic periodic checkpoint reporting to Pearl Observer |
+| `--no-pool-api` | `false` | Disable automatic GPUpool public worker API polling |
+| `--audit-duration` | `0` | Optional duration (e.g. `1h`) for one-shot scheduled receipt save & POST |
 | `--receipt-dir` | `.` | Directory for `audit_receipt_<id>.json` files |
 | `--pool-fee-pct` | `1.0` | Advertised pool fee % recorded in receipts |
 | `--miner-devfee-pct` | `1.0` | Advertised miner devfee % recorded in receipts (BzMiner Pearl default: `1%`) |
@@ -117,8 +125,10 @@ Invoke-RestMethod http://127.0.0.1:3334/audit/live
 
 | Tool | Arguments | Purpose |
 | --- | --- | --- |
-| `get_live_audit` | `{}` | Live Stratum counters, RTT, 3-way hashrate reconciliation, rolling 1-min `timeseries`, `pearls_won`, clickable `links`, and MCP App UI (`ui://pearl-observer/live-audit.html`) |
-| `check_devfee_bypass` | `{"scan_now": true}` | Immediate OS socket scan + cumulative bypass diversion % and destinations |
+| `check_audit_status` | `{}` | Live proxy/miner health, baseline progress, `proxy_value_saved`, `devfee_destinations`, and 95% Poisson CI verdict (no widget) |
+| `get_audit_report` | `{"force_preview": false}` | Full audit receipt, verdict badge, devfee endpoints table, and MCP App UI (`ui://pearl-observer/live-audit.html`) once baseline completes (or preview) |
+| `get_live_audit` | `{}` | Widget-free alias for `check_audit_status` |
+| `check_devfee_bypass` | `{"scan_now": true}` | Immediate OS socket scan + cumulative bypass diversion %, and `devfee_destinations` (`known_devfee` vs `unverified_external`) |
 | `submit_audit_receipt` | `{"dry_run": false, "report_url": "..."}` | Build canonical `pearl.audit.v1` receipt + `receipt_sha256`, save `audit_receipt_<id>.json`, and POST to Pearl Observer |
 
 ---
