@@ -1,0 +1,15 @@
+# Compiled binaries
+/pearl-pool-proxy
+/pearl-pool-proxy.exe
+*.exe
+*.out
+*.test
+
+# Local audit receipts generated during runs
+audit_receipt_*.json
+
+# IDE / OS artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

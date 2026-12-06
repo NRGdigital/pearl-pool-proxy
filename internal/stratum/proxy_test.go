@@ -1,0 +1,394 @@
+package stratum
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"math/big"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/NRGdigital/pearl-pool-proxy/internal/audit"
+	"github.com/NRGdigital/pearl-pool-proxy/internal/config"
+)
+
+type mockPool struct {
+	ln           net.Listener
+	mu           sync.Mutex
+	receivedSubs []string
+	receivedAuth []string
+	ackDelay     time.Duration
+}
+
+func startMockPool(t *testing.T, ackDelay time.Duration, onConn func(c net.Conn, mp *mockPool)) *mockPool {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock pool: %v", err)
+	}
+	mp := &mockPool{ln: ln, ackDelay: ackDelay}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				onConn(conn, mp)
+			}(c)
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close() })
+	return mp
+}
+
+func (mp *mockPool) recordSubmit(jobID string) {
+	mp.mu.Lock()
+	defer mp.mu.Unlock()
+	mp.receivedSubs = append(mp.receivedSubs, jobID)
+}
+
+func (mp *mockPool) recordAuth(raw string) {
+	mp.mu.Lock()
+	defer mp.mu.Unlock()
+	mp.receivedAuth = append(mp.receivedAuth, raw)
+}
+
+func (mp *mockPool) submits() []string {
+	mp.mu.Lock()
+	defer mp.mu.Unlock()
+	cp := make([]string, len(mp.receivedSubs))
+	copy(cp, mp.receivedSubs)
+	return cp
+}
+
+func (mp *mockPool) auths() []string {
+	mp.mu.Lock()
+	defer mp.mu.Unlock()
+	cp := make([]string, len(mp.receivedAuth))
+	copy(cp, mp.receivedAuth)
+	return cp
+}
+
+func startTestProxy(t *testing.T, upstreamAddr string, extraArgs ...string) (string, *audit.State, context.CancelFunc) {
+	t.Helper()
+	args := append([]string{
+		"--listen", "127.0.0.1:0",
+		"--upstream", "stratum+tcp://" + upstreamAddr,
+		"--wallet", config.DefaultWallet,
+		"--no-watchdog",
+		"--no-bzminer",
+	}, extraArgs...)
+	cfg, err := config.Parse(args)
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	state := audit.NewState(cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	proxy := NewProxy(cfg, state, nil)
+	addr, err := proxy.Start(ctx)
+	if err != nil {
+		t.Fatalf("proxy.Start: %v", err)
+	}
+	return addr.String(), state, cancel
+}
+
+func TestStaleDropDuplicateFilterAndPearlWorkAccounting(t *testing.T) {
+	// Target corresponding to difficulty ~16 (exact GPUpool format).
+	targetHex := "000000000ffff000000000000000000000000000000000000000000000000000"
+	expectedDiff, expectedWork, err := TargetToDifficultyAndWork(targetHex)
+	if err != nil {
+		t.Fatalf("TargetToDifficultyAndWork: %v", err)
+	}
+
+	mp := startMockPool(t, 12*time.Millisecond, func(c net.Conn, mp *mockPool) {
+		r := bufio.NewReaderSize(c, 64*1024)
+		for {
+			line, err := ReadLineBounded(r, MaxFrameBytes)
+			if err != nil {
+				return
+			}
+			msg, err := ParseMessage(line)
+			if err != nil {
+				continue
+			}
+			switch msg.Method {
+			case "mining.subscribe":
+				_, _ = fmt.Fprintf(c, `{"id":%s,"result":[[],"deadbeef01020304",0],"error":null}`+"\n", msg.ID)
+			case "mining.authorize":
+				mp.recordAuth(string(msg.Params))
+				_, _ = fmt.Fprintf(c, `{"id":%s,"result":true,"error":null}`+"\n", msg.ID)
+				// Issue job 1 (clean_jobs=true)
+				_, _ = fmt.Fprintf(c, `{"id":null,"method":"mining.notify","params":{"job_id":"prl-job1","target":"%s","difficulty":%f,"height":150000,"clean_jobs":true}}`+"\n", targetHex, expectedDiff)
+			case "mining.submit":
+				sub, ok := ExtractSubmit(msg.Params)
+				if ok {
+					mp.recordSubmit(sub.JobID)
+				}
+				time.Sleep(mp.ackDelay)
+				_, _ = fmt.Fprintf(c, `{"id":%s,"result":true,"error":null}`+"\n", msg.ID)
+				if sub.JobID == "prl-job1" {
+					// Immediately push clean_jobs=true job 2 so any subsequent prl-job1 submit is stale.
+					_, _ = fmt.Fprintf(c, `{"id":null,"method":"mining.notify","params":{"job_id":"prl-job2","target":"%s","difficulty":%f,"height":150001,"clean_jobs":true}}`+"\n", targetHex, expectedDiff)
+				}
+			}
+		}
+	})
+
+	proxyAddr, state, _ := startTestProxy(t, mp.ln.Addr().String())
+	conn, err := net.DialTimeout("tcp", proxyAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	reader := bufio.NewReaderSize(conn, 64*1024)
+
+	send := func(s string) {
+		t.Helper()
+		if _, err := conn.Write([]byte(s + "\n")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	recv := func() *Message {
+		t.Helper()
+		line, err := ReadLineBounded(reader, MaxFrameBytes)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		m, err := ParseMessage(line)
+		if err != nil {
+			t.Fatalf("parse %q: %v", string(line), err)
+		}
+		return m
+	}
+
+	// 1. Subscribe + Authorize
+	send(`{"id":1,"method":"mining.subscribe","params":["BzMiner/100.82"]}`)
+	_ = recv()
+	send(fmt.Sprintf(`{"id":2,"method":"mining.authorize","params":["%s.rig01","x"]}`, config.DefaultWallet))
+	_ = recv()
+	notify1 := recv()
+	if notify1.Method != "mining.notify" {
+		t.Fatalf("expected mining.notify, got %s", notify1.Method)
+	}
+
+	// 2. Submit a large (>150 KiB) Pearl plain proof on prl-job1 -> accepted by pool, triggers clean_jobs=true prl-job2
+	bigProof := base64.StdEncoding.EncodeToString(make([]byte, 120*1024))
+	send(fmt.Sprintf(`{"id":3,"method":"mining.submit","params":{"job_id":"prl-job1","plain_proof":"%s"}}`, bigProof))
+	ack3 := recv()
+	if !IsAcceptedResponse(ack3) {
+		t.Fatalf("expected job1 share accepted, got result=%s error=%s", ack3.Result, ack3.Error)
+	}
+	notify2 := recv()
+	if notify2.Method != "mining.notify" {
+		t.Fatalf("expected second mining.notify, got %s", notify2.Method)
+	}
+
+	// 3. Submit stale share for prl-job1 -> MUST be dropped locally (code 21) without reaching upstream
+	send(`{"id":4,"method":"mining.submit","params":{"job_id":"prl-job1","plain_proof":"AAAA"}}`)
+	staleResp := recv()
+	if IsAcceptedResponse(staleResp) || !strings.Contains(string(staleResp.Error), "21") {
+		t.Fatalf("expected local stale error code 21, got result=%s error=%s", staleResp.Result, staleResp.Error)
+	}
+
+	// 4. Submit valid share on prl-job2 -> accepted by pool
+	send(`{"id":5,"method":"mining.submit","params":{"job_id":"prl-job2","plain_proof":"BBBB"}}`)
+	ack5 := recv()
+	if !IsAcceptedResponse(ack5) {
+		t.Fatalf("expected job2 share accepted, got result=%s error=%s", ack5.Result, ack5.Error)
+	}
+
+	// 5. Submit exact duplicate share on prl-job2 -> MUST be dropped locally (code 22) without reaching upstream
+	send(`{"id":6,"method":"mining.submit","params":{"job_id":"prl-job2","plain_proof":"BBBB"}}`)
+	dupResp := recv()
+	if IsAcceptedResponse(dupResp) || !strings.Contains(string(dupResp.Error), "22") {
+		t.Fatalf("expected local duplicate error code 22, got result=%s error=%s", dupResp.Result, dupResp.Error)
+	}
+
+	// Verify upstream only saw the 2 valid shares, NEVER the stale or duplicate shares.
+	subs := mp.submits()
+	if len(subs) != 2 || subs[0] != "prl-job1" || subs[1] != "prl-job2" {
+		t.Fatalf("unexpected upstream submits: %v", subs)
+	}
+
+	snap := state.LiveSnapshot(time.Now().UTC())
+	if snap.Miner.UserAgent != "BzMiner/100.82" || snap.Miner.SoftwareName != "BzMiner" || snap.Miner.SoftwareVersion != "100.82" {
+		t.Fatalf("unexpected miner identity: %+v", snap.Miner)
+	}
+	if snap.Miner.WorkerName != "rig01" {
+		t.Fatalf("expected worker rig01, got %q", snap.Miner.WorkerName)
+	}
+	if snap.Stratum.SharesSubmittedToProxy != 4 {
+		t.Fatalf("expected 4 submitted shares, got %d", snap.Stratum.SharesSubmittedToProxy)
+	}
+	if snap.Stratum.SharesForwardedUpstream != 2 || snap.Stratum.SharesAccepted != 2 {
+		t.Fatalf("expected 2 forwarded & 2 accepted, got fwd=%d acc=%d", snap.Stratum.SharesForwardedUpstream, snap.Stratum.SharesAccepted)
+	}
+	if snap.Stratum.SharesDroppedStaleLocal != 1 {
+		t.Fatalf("expected 1 stale drop, got %d", snap.Stratum.SharesDroppedStaleLocal)
+	}
+	if snap.Stratum.SharesDroppedDuplicateLoc != 1 {
+		t.Fatalf("expected 1 duplicate drop, got %d", snap.Stratum.SharesDroppedDuplicateLoc)
+	}
+	if snap.Stratum.AckRTTMS.Samples != 2 || snap.Stratum.AckRTTMS.Min < 5 {
+		t.Fatalf("expected 2 RTT samples >= 5ms, got %+v", snap.Stratum.AckRTTMS)
+	}
+	twoSharesWork := new(big.Int).Mul(expectedWork, big.NewInt(2)).String()
+	if snap.Stratum.AcceptedWorkSum != twoSharesWork {
+		t.Fatalf("accepted_work_sum mismatch: got %s want %s", snap.Stratum.AcceptedWorkSum, twoSharesWork)
+	}
+	if snap.Stratum.DiffPerSec <= 0 || snap.HashrateReconciliation.ProxyVerifiedHS <= 0 {
+		t.Fatalf("expected positive diff_per_sec and proxy_verified_hs, got diff/s=%f hs=%f",
+			snap.Stratum.DiffPerSec, snap.HashrateReconciliation.ProxyVerifiedHS)
+	}
+	if len(snap.Stratum.WalletSwitchAlerts) != 0 {
+		t.Fatalf("expected zero wallet switch alerts, got %+v", snap.Stratum.WalletSwitchAlerts)
+	}
+}
+
+func TestWalletSwitchAlertObserveAndBlockModes(t *testing.T) {
+	rogueWallet := "prl1p000000000000000000000000000000000000000000000000000000rogue"
+
+	t.Run("observe_and_flag_default", func(t *testing.T) {
+		mp := startMockPool(t, 0, func(c net.Conn, mp *mockPool) {
+			r := bufio.NewReader(c)
+			for {
+				line, err := ReadLineBounded(r, MaxFrameBytes)
+				if err != nil {
+					return
+				}
+				msg, _ := ParseMessage(line)
+				if msg != nil && msg.Method == "mining.authorize" {
+					mp.recordAuth(string(msg.Params))
+					_, _ = fmt.Fprintf(c, `{"id":%s,"result":true,"error":null}`+"\n", msg.ID)
+				}
+			}
+		})
+		proxyAddr, state, _ := startTestProxy(t, mp.ln.Addr().String())
+		conn, err := net.DialTimeout("tcp", proxyAddr, 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = fmt.Fprintf(conn, `{"id":1,"method":"mining.authorize","params":{"wallet":"%s","worker":"devfee"}}`+"\n", rogueWallet)
+		line, err := ReadLineBounded(bufio.NewReader(conn), MaxFrameBytes)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		var resp Message
+		_ = json.Unmarshal(line, &resp)
+		if !IsAcceptedResponse(&resp) {
+			t.Fatalf("in observe mode, upstream authorize response should pass through; got %s", string(line))
+		}
+		snap := state.LiveSnapshot(time.Now().UTC())
+		if len(snap.Stratum.WalletSwitchAlerts) != 1 {
+			t.Fatalf("expected 1 wallet switch alert, got %d", len(snap.Stratum.WalletSwitchAlerts))
+		}
+		alert := snap.Stratum.WalletSwitchAlerts[0]
+		if alert.ObservedWallet != rogueWallet || alert.Blocked {
+			t.Fatalf("unexpected alert payload: %+v", alert)
+		}
+	})
+
+	t.Run("strict_block_mode", func(t *testing.T) {
+		mp := startMockPool(t, 0, func(c net.Conn, mp *mockPool) {
+			r := bufio.NewReader(c)
+			for {
+				line, err := ReadLineBounded(r, MaxFrameBytes)
+				if err != nil {
+					return
+				}
+				msg, _ := ParseMessage(line)
+				if msg != nil && msg.Method == "mining.authorize" {
+					mp.recordAuth(string(msg.Params))
+					_, _ = fmt.Fprintf(c, `{"id":%s,"result":true,"error":null}`+"\n", msg.ID)
+				}
+			}
+		})
+		proxyAddr, state, _ := startTestProxy(t, mp.ln.Addr().String(), "--block-unauthorized-wallet")
+		conn, err := net.DialTimeout("tcp", proxyAddr, 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = fmt.Fprintf(conn, `{"id":9,"method":"mining.authorize","params":["%s.skim","x"]}`+"\n", rogueWallet)
+		line, err := ReadLineBounded(bufio.NewReader(conn), MaxFrameBytes)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if !strings.Contains(string(line), "24") || !strings.Contains(string(line), "Unauthorized wallet") {
+			t.Fatalf("expected local error 24 in strict block mode, got %s", string(line))
+		}
+		if len(mp.auths()) != 0 {
+			t.Fatalf("upstream should not receive blocked authorize; got %v", mp.auths())
+		}
+		snap := state.LiveSnapshot(time.Now().UTC())
+		if len(snap.Stratum.WalletSwitchAlerts) != 1 || !snap.Stratum.WalletSwitchAlerts[0].Blocked {
+			t.Fatalf("expected blocked alert recorded, got %+v", snap.Stratum.WalletSwitchAlerts)
+		}
+	})
+}
+
+func TestClassicArrayStratumDialect(t *testing.T) {
+	mp := startMockPool(t, 0, func(c net.Conn, mp *mockPool) {
+		r := bufio.NewReader(c)
+		for {
+			line, err := ReadLineBounded(r, MaxFrameBytes)
+			if err != nil {
+				return
+			}
+			msg, _ := ParseMessage(line)
+			if msg == nil {
+				continue
+			}
+			switch msg.Method {
+			case "mining.authorize":
+				_, _ = fmt.Fprintf(c, `{"id":%s,"result":true,"error":null}`+"\n", msg.ID)
+				_, _ = fmt.Fprintf(c, `{"id":null,"method":"mining.set_difficulty","params":[256.0]}`+"\n")
+				_, _ = fmt.Fprintf(c, `{"id":null,"method":"mining.notify","params":["jobA","prev","cb1","cb2",[],"20000000","1a0ffff0","65000000",true]}`+"\n")
+			case "mining.submit":
+				mp.recordSubmit("classic")
+				_, _ = fmt.Fprintf(c, `{"id":%s,"result":true,"error":null}`+"\n", msg.ID)
+			}
+		}
+	})
+
+	proxyAddr, state, _ := startTestProxy(t, mp.ln.Addr().String())
+	conn, err := net.DialTimeout("tcp", proxyAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	r := bufio.NewReader(conn)
+
+	_, _ = fmt.Fprintf(conn, `{"id":1,"method":"mining.authorize","params":["%s.classicRig","x"]}`+"\n", config.DefaultWallet)
+	_, _ = ReadLineBounded(r, MaxFrameBytes) // auth ok
+	_, _ = ReadLineBounded(r, MaxFrameBytes) // set_difficulty
+	_, _ = ReadLineBounded(r, MaxFrameBytes) // notify jobA
+
+	_, _ = fmt.Fprintf(conn, `{"id":2,"method":"mining.submit","params":["%s.classicRig","jobA","00000001","65000001","deadbeef"]}`+"\n", config.DefaultWallet)
+	ackLine, err := ReadLineBounded(r, MaxFrameBytes)
+	if err != nil {
+		t.Fatalf("read ack: %v", err)
+	}
+	ack, _ := ParseMessage(ackLine)
+	if !IsAcceptedResponse(ack) {
+		t.Fatalf("expected classic share accepted, got %s", string(ackLine))
+	}
+
+	snap := state.LiveSnapshot(time.Now().UTC())
+	if snap.Stratum.AcceptedDiffSum != 256.0 {
+		t.Fatalf("expected accepted_diff_sum=256.0, got %f", snap.Stratum.AcceptedDiffSum)
+	}
+}

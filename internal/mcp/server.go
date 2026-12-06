@@ -1,0 +1,437 @@
+package mcp
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/NRGdigital/pearl-pool-proxy/internal/audit"
+	"github.com/NRGdigital/pearl-pool-proxy/internal/config"
+	"github.com/NRGdigital/pearl-pool-proxy/internal/watchdog"
+)
+
+const (
+	defaultProtocolVersion = "2025-03-26"
+	maxMCPBodyBytes        = 1 * 1024 * 1024
+)
+
+// Server serves /health, /audit/live, and Streamable HTTP JSON-RPC 2.0 /mcp.
+type Server struct {
+	cfg        *config.Config
+	state      *audit.State
+	wd         *watchdog.Watchdog
+	httpClient *http.Client
+	logger     *log.Logger
+	server     *http.Server
+	sessionID  string
+}
+
+// NewServer constructs the local HTTP/MCP API server.
+func NewServer(cfg *config.Config, state *audit.State, wd *watchdog.Watchdog, logger *log.Logger) *Server {
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	s := &Server{
+		cfg:        cfg,
+		state:      state,
+		wd:         wd,
+		httpClient: &http.Client{Timeout: 15 * time.Second},
+		logger:     logger,
+		sessionID:  hex.EncodeToString(b[:]),
+	}
+	s.server = &http.Server{
+		Addr:              cfg.APIListenAddr,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	return s
+}
+
+// Handler returns the http.Handler (exported for direct httptest verification).
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/audit/live", s.handleAuditLive)
+	mux.HandleFunc("/mcp", s.handleMCP)
+	return mux
+}
+
+// Start binds and serves the HTTP/MCP server until ctx is canceled.
+func (s *Server) Start(ctx context.Context) (net.Addr, error) {
+	ln, err := net.Listen("tcp", s.cfg.APIListenAddr)
+	if err != nil {
+		return nil, fmt.Errorf("api listen %s: %w", s.cfg.APIListenAddr, err)
+	}
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = s.server.Shutdown(shutCtx)
+	}()
+	go func() {
+		if err := s.server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.logger.Printf("[mcp] server error: %v", err)
+		}
+	}()
+	return ln.Addr(), nil
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	setCORS(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":          "ok",
+		"service":         "pearl-pool-proxy",
+		"proxy_version":   config.Version,
+		"uptime_sec":      int64(time.Since(s.state.StartedAt()).Seconds()),
+		"listen":          s.cfg.ListenAddr,
+		"upstream":        s.cfg.UpstreamURL,
+		"expected_wallet": s.cfg.ExpectedWallet,
+		"active_sessions": s.state.ActiveSessions(),
+	})
+}
+
+func (s *Server) handleAuditLive(w http.ResponseWriter, r *http.Request) {
+	setCORS(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.state.LiveSnapshot(time.Now().UTC()))
+}
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	setCORS(w)
+	w.Header().Set("Mcp-Session-Id", s.sessionID)
+
+	switch r.Method {
+	case http.MethodOptions:
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case http.MethodDelete:
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case http.MethodPost:
+		// handled below
+	default:
+		w.Header().Set("Allow", "POST, DELETE, OPTIONS")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxMCPBodyBytes+1))
+	if err != nil {
+		writeRPCError(w, http.StatusBadRequest, json.RawMessage("null"), -32700, "Failed to read request body", err.Error())
+		return
+	}
+	if len(body) > maxMCPBodyBytes {
+		writeRPCError(w, http.StatusRequestEntityTooLarge, json.RawMessage("null"), -32600, "Request payload too large", nil)
+		return
+	}
+
+	var req rpcRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeRPCError(w, http.StatusBadRequest, json.RawMessage("null"), -32700, "Parse error", err.Error())
+		return
+	}
+	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
+		writeRPCError(w, http.StatusBadRequest, req.ID, -32600, "Invalid Request: jsonrpc must be 2.0", nil)
+		return
+	}
+	if strings.TrimSpace(req.Method) == "" {
+		writeRPCError(w, http.StatusBadRequest, req.ID, -32600, "Invalid Request: method is required", nil)
+		return
+	}
+
+	// JSON-RPC notifications (no id) require HTTP 202 Accepted with empty body in Streamable HTTP MCP.
+	isNotification := len(strings.TrimSpace(string(req.ID))) == 0
+	if isNotification {
+		if req.Method == "notifications/initialized" || req.Method == "notifications/cancelled" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
+	switch req.Method {
+	case "initialize":
+		proto := defaultProtocolVersion
+		var initParams struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if len(req.Params) > 0 && json.Unmarshal(req.Params, &initParams) == nil && initParams.ProtocolVersion != "" {
+			switch initParams.ProtocolVersion {
+			case "2024-11-05", "2025-03-26", "2025-06-18":
+				proto = initParams.ProtocolVersion
+			}
+		}
+		writeRPCResult(w, req.ID, map[string]any{
+			"protocolVersion": proto,
+			"capabilities": map[string]any{
+				"tools": map[string]any{
+					"listChanged": false,
+				},
+			},
+			"serverInfo": map[string]any{
+				"name":    "pearl-pool-proxy",
+				"version": config.Version,
+			},
+		})
+
+	case "ping":
+		writeRPCResult(w, req.ID, map[string]any{})
+
+	case "tools/list":
+		writeRPCResult(w, req.ID, map[string]any{
+			"tools": toolDefinitions(),
+		})
+
+	case "tools/call":
+		s.handleToolCall(r.Context(), w, req)
+
+	default:
+		writeRPCError(w, http.StatusOK, req.ID, -32601, "Method not found: "+req.Method, nil)
+	}
+}
+
+func (s *Server) handleToolCall(ctx context.Context, w http.ResponseWriter, req rpcRequest) {
+	var params struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil || params.Name == "" {
+		writeRPCError(w, http.StatusOK, req.ID, -32602, "Invalid params: expected {name, arguments}", nil)
+		return
+	}
+
+	switch params.Name {
+	case "get_live_audit":
+		snap := s.state.LiveSnapshot(time.Now().UTC())
+		writeToolSuccess(w, req.ID, snap)
+
+	case "check_devfee_bypass":
+		args := struct {
+			ScanNow *bool `json:"scan_now"`
+		}{}
+		if len(params.Arguments) > 0 {
+			_ = json.Unmarshal(params.Arguments, &args)
+		}
+		scanNow := true
+		if args.ScanNow != nil {
+			scanNow = *args.ScanNow
+		}
+		var active []watchdog.SocketRecord
+		var scanErr string
+		if scanNow && s.wd != nil {
+			recs, err := s.wd.ScanOnce(ctx)
+			active = recs
+			if err != nil {
+				scanErr = err.Error()
+			}
+		}
+		if active == nil {
+			active = []watchdog.SocketRecord{}
+		}
+		stats := s.state.WatchdogSnapshot(time.Now().UTC())
+		verdict := "clean"
+		if len(active) > 0 || stats.BypassEventsCount > 0 {
+			verdict = "bypass_detected"
+		}
+		payload := map[string]any{
+			"verdict":               verdict,
+			"process_filter":        s.cfg.MinerProc,
+			"proxy_port":            s.cfg.ListenPort,
+			"active_bypass_sockets": active,
+			"watchdog_stats":        stats,
+		}
+		if scanErr != "" {
+			payload["scan_error"] = scanErr
+		}
+		writeToolSuccess(w, req.ID, payload)
+
+	case "submit_audit_receipt":
+		args := struct {
+			DryRun    bool   `json:"dry_run"`
+			ReportURL string `json:"report_url"`
+		}{}
+		if len(params.Arguments) > 0 {
+			if err := json.Unmarshal(params.Arguments, &args); err != nil {
+				writeRPCError(w, http.StatusOK, req.ID, -32602, "Invalid submit_audit_receipt arguments", err.Error())
+				return
+			}
+		}
+		targetURL := s.cfg.ReportURL
+		if strings.TrimSpace(args.ReportURL) != "" {
+			targetURL = strings.TrimSpace(args.ReportURL)
+		}
+		receipt, res, err := audit.PersistAndSubmit(ctx, s.httpClient, s.state, s.cfg.ReceiptDir, targetURL, args.DryRun)
+		if err != nil {
+			writeToolError(w, req.ID, map[string]any{"error": err.Error()})
+			return
+		}
+		writeToolSuccess(w, req.ID, map[string]any{
+			"result":  res,
+			"receipt": receipt,
+		})
+
+	default:
+		writeRPCError(w, http.StatusOK, req.ID, -32602, "Unknown tool: "+params.Name, nil)
+	}
+}
+
+func toolDefinitions() []map[string]any {
+	return []map[string]any{
+		{
+			"name":        "get_live_audit",
+			"description": "Return the live Pearl Pool Proxy auditing snapshot: Stratum share metrics, local stale/duplicate drops, pool ack RTT (min/avg/max/p95 ms), wallet-switch alerts, 3-way hashrate reconciliation (proxy vs BzMiner API vs optional pool API), and devfee bypass summary.",
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			"name":        "check_devfee_bypass",
+			"description": "Run an immediate cross-platform OS socket scan (netstat/tasklist on Windows, ss -tnp on Linux) for the monitored miner process and return all outbound TCP sockets bypassing the local proxy port alongside cumulative hidden devfee diversion stats.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"scan_now": map[string]any{
+						"type":        "boolean",
+						"description": "Run an immediate OS socket scan before returning results (default true).",
+						"default":     true,
+					},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			"name":        "submit_audit_receipt",
+			"description": "Finalize a canonical pearl.audit.v1 receipt with SHA-256 integrity digest, persist audit_receipt_<id>.json locally, and POST it to Pearl Observer (or save locally only when dry_run is true).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"dry_run": map[string]any{
+						"type":        "boolean",
+						"description": "If true, compute SHA-256 and save audit_receipt_<id>.json locally without POSTing to the remote API.",
+						"default":     false,
+					},
+					"report_url": map[string]any{
+						"type":        "string",
+						"description": "Optional override URL for audit submission (defaults to --report-url).",
+					},
+				},
+				"additionalProperties": false,
+			},
+		},
+	}
+}
+
+func writeToolSuccess(w http.ResponseWriter, id json.RawMessage, payload any) {
+	pretty, _ := json.MarshalIndent(payload, "", "  ")
+	writeRPCResult(w, id, map[string]any{
+		"content": []map[string]any{
+			{
+				"type": "text",
+				"text": string(pretty),
+			},
+		},
+		"structuredContent": payload,
+		"isError":           false,
+	})
+}
+
+func writeToolError(w http.ResponseWriter, id json.RawMessage, payload any) {
+	pretty, _ := json.MarshalIndent(payload, "", "  ")
+	writeRPCResult(w, id, map[string]any{
+		"content": []map[string]any{
+			{
+				"type": "text",
+				"text": string(pretty),
+			},
+		},
+		"structuredContent": payload,
+		"isError":           true,
+	})
+}
+
+func writeRPCResult(w http.ResponseWriter, id json.RawMessage, result any) {
+	writeJSON(w, http.StatusOK, rpcResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result:  result,
+	})
+}
+
+func writeRPCError(w http.ResponseWriter, httpStatus int, id json.RawMessage, code int, msg string, data any) {
+	if len(strings.TrimSpace(string(id))) == 0 {
+		id = json.RawMessage("null")
+	}
+	writeJSON(w, httpStatus, rpcResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error: &rpcError{
+			Code:    code,
+			Message: msg,
+			Data:    data,
+		},
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
+func setCORS(w http.ResponseWriter) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id")
+}

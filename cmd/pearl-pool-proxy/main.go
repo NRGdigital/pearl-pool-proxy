@@ -1,0 +1,110 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/NRGdigital/pearl-pool-proxy/internal/audit"
+	"github.com/NRGdigital/pearl-pool-proxy/internal/bzminer"
+	"github.com/NRGdigital/pearl-pool-proxy/internal/config"
+	"github.com/NRGdigital/pearl-pool-proxy/internal/mcp"
+	"github.com/NRGdigital/pearl-pool-proxy/internal/stratum"
+	"github.com/NRGdigital/pearl-pool-proxy/internal/watchdog"
+)
+
+func main() {
+	cfg, err := config.Parse(os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "pearl-pool-proxy: %v\n", err)
+		os.Exit(2)
+	}
+	if cfg.ShowVersion {
+		fmt.Printf("pearl-pool-proxy v%s (Pearl Observer / NRG Digital)\n", config.Version)
+		return
+	}
+
+	logger := log.New(os.Stdout, "", log.LstdFlags|log.LUTC)
+	state := audit.NewState(cfg)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	proxy := stratum.NewProxy(cfg, state, logger)
+	stratumAddr, err := proxy.Start(ctx)
+	if err != nil {
+		logger.Fatalf("failed to start stratum proxy: %v", err)
+	}
+
+	var wd *watchdog.Watchdog
+	if !cfg.DisableWatchdog {
+		wd = watchdog.NewWatchdog(
+			cfg.MinerProc,
+			cfg.ListenPort,
+			cfg.APIPort,
+			cfg.BzMinerPort,
+			cfg.WatchdogInterval,
+			state,
+			logger,
+		)
+		go wd.Run(ctx)
+	}
+
+	if !cfg.DisableBzMiner {
+		poller := bzminer.NewPoller(cfg.BzMinerURL, cfg.PoolAPIURL, cfg.BzMinerInterval, state, logger)
+		go poller.Run(ctx)
+	}
+
+	mcpServer := mcp.NewServer(cfg, state, wd, logger)
+	apiAddr, err := mcpServer.Start(ctx)
+	if err != nil {
+		logger.Fatalf("failed to start local MCP/API server: %v", err)
+	}
+
+	logger.Printf("Pearl Pool Proxy v%s started", config.Version)
+	logger.Printf("  Stratum listen : %s -> upstream %s (tls=%v)", stratumAddr, cfg.UpstreamURL, cfg.UpstreamTLS)
+	logger.Printf("  Expected wallet: %s (block_unauthorized=%v)", cfg.ExpectedWallet, cfg.BlockUnauthorizedWallet)
+	logger.Printf("  Local MCP/API  : http://%s (/mcp, /audit/live, /health)", apiAddr)
+	logger.Printf("  Report URL     : %s", cfg.ReportURL)
+	if !cfg.DisableBzMiner {
+		logger.Printf("  BzMiner poller : %s (every %s)", cfg.BzMinerURL, cfg.BzMinerInterval)
+	}
+	if !cfg.DisableWatchdog {
+		logger.Printf("  Socket watchdog: process=%q (every %s)", cfg.MinerProc, cfg.WatchdogInterval)
+	}
+	if cfg.MinerBinarySHA256 != "" {
+		logger.Printf("  Miner binary   : %s (sha256=%s)", cfg.MinerBinPath, cfg.MinerBinarySHA256)
+	}
+	if cfg.AuditDuration > 0 {
+		logger.Printf("  Auto-submit    : scheduled in %s -> dir=%s", cfg.AuditDuration, cfg.ReceiptDir)
+		go runScheduledSubmission(ctx, cfg, state, logger)
+	}
+
+	<-ctx.Done()
+	logger.Printf("shutting down pearl-pool-proxy...")
+	_ = proxy.Close()
+}
+
+func runScheduledSubmission(ctx context.Context, cfg *config.Config, state *audit.State, logger *log.Logger) {
+	timer := time.NewTimer(cfg.AuditDuration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+		submitCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		_, res, err := audit.PersistAndSubmit(submitCtx, &http.Client{Timeout: 15 * time.Second}, state, cfg.ReceiptDir, cfg.ReportURL, false)
+		if err != nil {
+			logger.Printf("[audit] scheduled receipt failed: %v", err)
+			return
+		}
+		logger.Printf("[audit] scheduled receipt saved=%s id=%s sha256=%s submitted=%v status=%d err=%s",
+			res.SavedPath, res.ReceiptID, res.ReceiptSHA256, res.Submitted, res.HTTPStatus, res.SubmitError)
+	}
+}

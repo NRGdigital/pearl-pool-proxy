@@ -1,0 +1,756 @@
+package audit
+
+import (
+	"math"
+	"math/big"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/NRGdigital/pearl-pool-proxy/internal/config"
+)
+
+const (
+	SchemaVersion  = "pearl.audit.v1"
+	maxRTTSamples  = 4096
+	maxAlertEvents = 256
+)
+
+// WalletSwitchAlert records an observed mining.authorize or submit using a wallet other than ExpectedWallet.
+type WalletSwitchAlert struct {
+	Timestamp      int64  `json:"timestamp"`
+	SessionID      uint64 `json:"session_id"`
+	Method         string `json:"method"`
+	ExpectedWallet string `json:"expected_wallet"`
+	ObservedWallet string `json:"observed_wallet"`
+	WorkerName     string `json:"worker_name"`
+	Blocked        bool   `json:"blocked"`
+}
+
+// BypassDestination tracks one remote ip:port observed bypassing the proxy from the miner process.
+type BypassDestination struct {
+	RemoteAddr  string  `json:"remote_addr"`
+	FirstSeen   int64   `json:"first_seen"`
+	LastSeen    int64   `json:"last_seen"`
+	ObservedSec float64 `json:"observed_sec"`
+	Hits        int64   `json:"hits"`
+}
+
+// BzMinerSample is one normalized poll from the miner local HTTP API.
+type BzMinerSample struct {
+	Timestamp        time.Time
+	Endpoint         string
+	Version          string
+	HashrateHS       float64
+	ValidSolutions   int64
+	RejectedSols     int64
+	StaleSolutions   int64
+	InvalidSolutions int64
+	AverageLatencyMS float64
+	WatchdogRestarts int64
+	GPUModels        []string
+	PowerWatts       float64
+}
+
+// PoolAPISample is an optional reading from an upstream pool's HTTP stats API.
+type PoolAPISample struct {
+	Timestamp  time.Time
+	HashrateHS float64
+}
+
+// LiveSnapshot is returned by /audit/live and the MCP get_live_audit tool.
+type LiveSnapshot struct {
+	Status                string                 `json:"status"`
+	ProxyVersion          string                 `json:"proxy_version"`
+	StartedAt             int64                  `json:"started_at"`
+	CapturedAt            int64                  `json:"captured_at"`
+	UptimeSec             int64                  `json:"uptime_sec"`
+	ActiveSessions        int                    `json:"active_sessions"`
+	Pool                  PoolInfo               `json:"pool"`
+	Miner                 MinerInfo              `json:"miner"`
+	Stratum               StratumStats           `json:"stratum"`
+	HashrateReconciliation HashrateReconciliation `json:"hashrate_reconciliation"`
+	DevFeeWatchdog        WatchdogStats          `json:"devfee_watchdog"`
+	MinerLatestAPI        *MinerLatestAPI        `json:"miner_latest_api,omitempty"`
+}
+
+// MinerLatestAPI holds diagnostic telemetry from the latest BzMiner API poll.
+type MinerLatestAPI struct {
+	Endpoint         string   `json:"endpoint"`
+	LastPolledAt     int64    `json:"last_polled_at"`
+	LastError        string   `json:"last_error,omitempty"`
+	LatestHashrateHS float64  `json:"latest_hashrate_hs"`
+	ValidSolutions   int64    `json:"valid_solutions"`
+	RejectedSols     int64    `json:"rejected_solutions"`
+	StaleSolutions   int64    `json:"stale_solutions"`
+	InvalidSolutions int64    `json:"invalid_solutions"`
+	AverageLatencyMS float64  `json:"average_latency_ms"`
+	WatchdogRestarts int64    `json:"watchdog_restarts"`
+	PowerWatts       float64  `json:"power_watts"`
+	GPUModels        []string `json:"gpu_models"`
+}
+
+// PoolInfo describes the audited upstream Stratum pool.
+type PoolInfo struct {
+	URL              string  `json:"url"`
+	Host             string  `json:"host"`
+	Port             int     `json:"port"`
+	TLS              bool    `json:"tls"`
+	AdvertisedFeePct float64 `json:"advertised_fee_pct"`
+}
+
+// MinerInfo describes the audited miner identity and binary attestation.
+type MinerInfo struct {
+	ExpectedWallet      string   `json:"expected_wallet"`
+	WorkerName          string   `json:"worker_name"`
+	UserAgent           string   `json:"user_agent"`
+	SoftwareName        string   `json:"software_name"`
+	SoftwareVersion     string   `json:"software_version"`
+	ProcessName         string   `json:"process_name"`
+	BinarySHA256        *string  `json:"binary_sha256"`
+	GPUModels           []string `json:"gpu_models"`
+	AdvertisedDevFeePct float64  `json:"advertised_devfee_pct"`
+}
+
+// RTTStats summarizes pool share acknowledgement round-trip latency in milliseconds.
+type RTTStats struct {
+	Samples int64   `json:"samples"`
+	Min     float64 `json:"min"`
+	Avg     float64 `json:"avg"`
+	Max     float64 `json:"max"`
+	P95     float64 `json:"p95"`
+}
+
+// StratumStats summarizes all audited Stratum V1 wire telemetry.
+type StratumStats struct {
+	SessionsTotal             int64               `json:"sessions_total"`
+	UpstreamReconnects        int64               `json:"upstream_reconnects"`
+	NotifyJobsTotal           int64               `json:"notify_jobs_total"`
+	CleanJobsTotal            int64               `json:"clean_jobs_total"`
+	SharesSubmittedToProxy    int64               `json:"shares_submitted_to_proxy"`
+	SharesForwardedUpstream   int64               `json:"shares_forwarded_upstream"`
+	SharesAccepted            int64               `json:"shares_accepted"`
+	SharesRejectedByPool      int64               `json:"shares_rejected_by_pool"`
+	SharesDroppedStaleLocal   int64               `json:"shares_dropped_stale_local"`
+	SharesDroppedDuplicateLoc int64               `json:"shares_dropped_duplicate_local"`
+	AcceptedDiffSum           float64             `json:"accepted_diff_sum"`
+	AcceptedWorkSum           string              `json:"accepted_work_sum"`
+	DiffPerSec                float64             `json:"diff_per_sec"`
+	AckRTTMS                  RTTStats            `json:"ack_rtt_ms"`
+	WalletSwitchAlerts        []WalletSwitchAlert `json:"wallet_switch_alerts"`
+}
+
+// HashrateReconciliation captures 3-way hashrate comparison (proxy vs miner API vs optional pool API).
+type HashrateReconciliation struct {
+	ProxyVerifiedHS    float64  `json:"proxy_verified_hs"`
+	MinerReportedHS    *float64 `json:"miner_reported_hs"`
+	PoolReportedHS     *float64 `json:"pool_reported_hs"`
+	MinerAPISamples    int64    `json:"miner_api_samples"`
+	MinerVsProxyRatio  *float64 `json:"miner_vs_proxy_ratio"`
+	MinerInflationPct  *float64 `json:"miner_inflation_pct"`
+}
+
+// WatchdogStats captures OS socket watchdog telemetry for hidden devfee / skimming bypass detection.
+type WatchdogStats struct {
+	OS                string              `json:"os"`
+	PollsTotal        int64               `json:"polls_total"`
+	PollIntervalSec   float64             `json:"poll_interval_sec"`
+	BypassEventsCount int64               `json:"bypass_events_count"`
+	BypassDurationSec float64             `json:"bypass_duration_sec"`
+	BypassPct         float64             `json:"bypass_pct"`
+	Destinations      []BypassDestination `json:"destinations"`
+	LastError         string              `json:"last_error,omitempty"`
+}
+
+// State is the central thread-safe collector for live auditing and receipt snapshots.
+type State struct {
+	mu  sync.RWMutex
+	cfg *config.Config
+
+	startedAt time.Time
+
+	activeSessions     int
+	sessionsTotal      int64
+	upstreamReconnects int64
+	notifyJobsTotal    int64
+	cleanJobsTotal     int64
+
+	workerName      string
+	userAgent       string
+	softwareName    string
+	softwareVersion string
+
+	sharesSubmittedProxy   int64
+	sharesForwarded        int64
+	sharesAccepted         int64
+	sharesRejectedPool     int64
+	sharesDroppedStale     int64
+	sharesDroppedDuplicate int64
+
+	acceptedDiffSum float64
+	acceptedWorkSum *big.Int
+
+	rttSamples int64
+	rttMinMS   float64
+	rttMaxMS   float64
+	rttSumMS   float64
+	rttRing    []float64
+	rttRingIdx int
+
+	walletAlerts []WalletSwitchAlert
+
+	// BzMiner API aggregation
+	minerAPISamples int64
+	minerHashSumHS  float64
+	minerLatest     *MinerLatestAPI
+	minerLastError  string
+	gpuModels       []string
+
+	// Optional pool API aggregation
+	poolAPISamples int64
+	poolHashSumHS  float64
+
+	// OS socket watchdog aggregation
+	watchdogOS       string
+	watchdogPolls    int64
+	watchdogInterval time.Duration
+	bypassEvents     int64
+	bypassSec        float64
+	bypassActive     bool
+	bypassDests      map[string]*BypassDestination
+	watchdogLastErr  string
+}
+
+// NewState creates an initialized audit State.
+func NewState(cfg *config.Config) *State {
+	return &State{
+		cfg:              cfg,
+		startedAt:        time.Now().UTC(),
+		acceptedWorkSum:  new(big.Int),
+		rttRing:          make([]float64, 0, 256),
+		walletAlerts:     make([]WalletSwitchAlert, 0),
+		gpuModels:        make([]string, 0),
+		watchdogOS:       runtime.GOOS,
+		watchdogInterval: cfg.WatchdogInterval,
+		bypassDests:      make(map[string]*BypassDestination),
+	}
+}
+
+// StartedAt returns the audit start timestamp.
+func (s *State) StartedAt() time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.startedAt
+}
+
+// OnSessionStart records a new miner TCP connection.
+func (s *State) OnSessionStart() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessionsTotal > 0 && s.activeSessions == 0 {
+		s.upstreamReconnects++
+	}
+	s.activeSessions++
+	s.sessionsTotal++
+	return uint64(s.sessionsTotal)
+}
+
+// OnSessionEnd records a closed miner TCP connection.
+func (s *State) OnSessionEnd() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeSessions > 0 {
+		s.activeSessions--
+	}
+}
+
+// RecordUpstreamReconnect records an upstream pool reconnect event.
+func (s *State) RecordUpstreamReconnect() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.upstreamReconnects++
+}
+
+// RecordUserAgent records the miner User-Agent observed in mining.subscribe.
+func (s *State) RecordUserAgent(ua string) {
+	ua = strings.TrimSpace(ua)
+	if ua == "" {
+		return
+	}
+	name, ver := ParseUserAgent(ua)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.userAgent = ua
+	if name != "" {
+		s.softwareName = name
+	}
+	if ver != "" {
+		s.softwareVersion = ver
+	}
+}
+
+// RecordWorker records the authorized worker name.
+func (s *State) RecordWorker(worker string) {
+	worker = strings.TrimSpace(worker)
+	if worker == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.workerName = worker
+}
+
+// RecordNotify records a mining.notify broadcast from the upstream pool.
+func (s *State) RecordNotify(cleanJobs bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.notifyJobsTotal++
+	if cleanJobs {
+		s.cleanJobsTotal++
+	}
+}
+
+// RecordShareSubmitted records a mining.submit received from the miner.
+func (s *State) RecordShareSubmitted() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sharesSubmittedProxy++
+}
+
+// RecordShareForwarded records a share forwarded to the upstream pool.
+func (s *State) RecordShareForwarded() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sharesForwarded++
+}
+
+// RecordShareDroppedStale records a stale share dropped locally by the proxy.
+func (s *State) RecordShareDroppedStale() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sharesDroppedStale++
+}
+
+// RecordShareDroppedDuplicate records a duplicate share dropped locally by the proxy.
+func (s *State) RecordShareDroppedDuplicate() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sharesDroppedDuplicate++
+}
+
+// RecordShareAck records the upstream response and RTT for a forwarded share.
+func (s *State) RecordShareAck(accepted bool, rtt time.Duration, shareDiff float64, shareWork *big.Int) {
+	rttMS := float64(rtt.Microseconds()) / 1000.0
+	if rttMS < 0 {
+		rttMS = 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.rttSamples == 0 || rttMS < s.rttMinMS {
+		s.rttMinMS = rttMS
+	}
+	if rttMS > s.rttMaxMS {
+		s.rttMaxMS = rttMS
+	}
+	s.rttSamples++
+	s.rttSumMS += rttMS
+	if len(s.rttRing) < maxRTTSamples {
+		s.rttRing = append(s.rttRing, rttMS)
+	} else {
+		s.rttRing[s.rttRingIdx] = rttMS
+		s.rttRingIdx = (s.rttRingIdx + 1) % maxRTTSamples
+	}
+
+	if accepted {
+		s.sharesAccepted++
+		if shareDiff > 0 && !math.IsNaN(shareDiff) && !math.IsInf(shareDiff, 0) {
+			s.acceptedDiffSum += shareDiff
+		}
+		if shareWork != nil && shareWork.Sign() > 0 {
+			s.acceptedWorkSum.Add(s.acceptedWorkSum, shareWork)
+		}
+	} else {
+		s.sharesRejectedPool++
+	}
+}
+
+// RecordWalletSwitch records an unauthorized wallet detected in mining.authorize or submit.
+func (s *State) RecordWalletSwitch(sessionID uint64, method, observedWallet, worker string, blocked bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	alert := WalletSwitchAlert{
+		Timestamp:      time.Now().UTC().Unix(),
+		SessionID:      sessionID,
+		Method:         method,
+		ExpectedWallet: s.cfg.ExpectedWallet,
+		ObservedWallet: observedWallet,
+		WorkerName:     worker,
+		Blocked:        blocked,
+	}
+	if len(s.walletAlerts) < maxAlertEvents {
+		s.walletAlerts = append(s.walletAlerts, alert)
+	}
+}
+
+// RecordBzMinerSample incorporates a successful poll from the BzMiner HTTP API.
+func (s *State) RecordBzMinerSample(sample BzMinerSample) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sample.HashrateHS > 0 && !math.IsNaN(sample.HashrateHS) && !math.IsInf(sample.HashrateHS, 0) {
+		s.minerAPISamples++
+		s.minerHashSumHS += sample.HashrateHS
+	}
+	if len(sample.GPUModels) > 0 {
+		s.gpuModels = append([]string(nil), sample.GPUModels...)
+	}
+	if sample.Version != "" && s.softwareName == "" {
+		s.softwareName = "BzMiner"
+		s.softwareVersion = strings.TrimPrefix(strings.TrimSpace(sample.Version), "v")
+		if s.userAgent == "" {
+			s.userAgent = "BzMiner/" + s.softwareVersion
+		}
+	}
+	s.minerLastError = ""
+	s.minerLatest = &MinerLatestAPI{
+		Endpoint:         sample.Endpoint,
+		LastPolledAt:     sample.Timestamp.UTC().Unix(),
+		LatestHashrateHS: round4(sample.HashrateHS),
+		ValidSolutions:   sample.ValidSolutions,
+		RejectedSols:     sample.RejectedSols,
+		StaleSolutions:   sample.StaleSolutions,
+		InvalidSolutions: sample.InvalidSolutions,
+		AverageLatencyMS: round4(sample.AverageLatencyMS),
+		WatchdogRestarts: sample.WatchdogRestarts,
+		PowerWatts:       round4(sample.PowerWatts),
+		GPUModels:        append([]string(nil), s.gpuModels...),
+	}
+}
+
+// RecordBzMinerError records a failed BzMiner poll without discarding prior samples.
+func (s *State) RecordBzMinerError(err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.minerLastError = err.Error()
+	if s.minerLatest != nil {
+		s.minerLatest.LastError = s.minerLastError
+	}
+}
+
+// RecordPoolAPISample incorporates an optional pool-reported hashrate reading.
+func (s *State) RecordPoolAPISample(sample PoolAPISample) {
+	if sample.HashrateHS <= 0 || math.IsNaN(sample.HashrateHS) || math.IsInf(sample.HashrateHS, 0) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.poolAPISamples++
+	s.poolHashSumHS += sample.HashrateHS
+}
+
+// RecordWatchdogPoll records the outcome of one OS socket scan.
+// remoteAddrs contains all unique external ip:port targets observed bypassing the proxy during this poll.
+func (s *State) RecordWatchdogPoll(now time.Time, interval time.Duration, remoteAddrs []string, scanErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.watchdogPolls++
+	if interval > 0 {
+		s.watchdogInterval = interval
+	}
+	if scanErr != nil {
+		s.watchdogLastErr = scanErr.Error()
+		return
+	}
+	s.watchdogLastErr = ""
+	ts := now.UTC().Unix()
+	if len(remoteAddrs) == 0 {
+		s.bypassActive = false
+		return
+	}
+	if !s.bypassActive {
+		s.bypassEvents++
+		s.bypassActive = true
+	}
+	dt := interval.Seconds()
+	if dt <= 0 {
+		dt = s.cfg.WatchdogInterval.Seconds()
+	}
+	s.bypassSec += dt
+
+	seen := make(map[string]struct{}, len(remoteAddrs))
+	for _, addr := range remoteAddrs {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			continue
+		}
+		if _, dup := seen[addr]; dup {
+			continue
+		}
+		seen[addr] = struct{}{}
+		dest, ok := s.bypassDests[addr]
+		if !ok {
+			dest = &BypassDestination{
+				RemoteAddr: addr,
+				FirstSeen:  ts,
+				LastSeen:   ts,
+			}
+			s.bypassDests[addr] = dest
+		}
+		dest.LastSeen = ts
+		dest.ObservedSec += dt
+		dest.Hits++
+	}
+}
+
+// ActiveSessions returns current active miner connection count.
+func (s *State) ActiveSessions() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.activeSessions
+}
+
+// WatchdogSnapshot returns the current watchdog bypass stats.
+func (s *State) WatchdogSnapshot(now time.Time) WatchdogStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	elapsed := now.Sub(s.startedAt).Seconds()
+	return s.buildWatchdogLocked(elapsed)
+}
+
+// LiveSnapshot returns a consistent point-in-time view of all audit telemetry.
+func (s *State) LiveSnapshot(now time.Time) LiveSnapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	nowUTC := now.UTC()
+	elapsed := nowUTC.Sub(s.startedAt).Seconds()
+	if elapsed < 1 {
+		elapsed = 1
+	}
+
+	pool, miner, stratumStats, recon, wd := s.buildCoreLocked(elapsed)
+
+	var latestAPI *MinerLatestAPI
+	if s.minerLatest != nil {
+		cp := *s.minerLatest
+		cp.GPUModels = append([]string(nil), s.minerLatest.GPUModels...)
+		latestAPI = &cp
+	} else if s.minerLastError != "" {
+		latestAPI = &MinerLatestAPI{
+			Endpoint:  s.cfg.BzMinerURL,
+			LastError: s.minerLastError,
+			GPUModels: []string{},
+		}
+	}
+
+	return LiveSnapshot{
+		Status:                 "running",
+		ProxyVersion:           config.Version,
+		StartedAt:              s.startedAt.Unix(),
+		CapturedAt:             nowUTC.Unix(),
+		UptimeSec:              int64(nowUTC.Sub(s.startedAt).Seconds()),
+		ActiveSessions:         s.activeSessions,
+		Pool:                   pool,
+		Miner:                  miner,
+		Stratum:                stratumStats,
+		HashrateReconciliation: recon,
+		DevFeeWatchdog:         wd,
+		MinerLatestAPI:         latestAPI,
+	}
+}
+
+func (s *State) buildCoreLocked(elapsedSec float64) (PoolInfo, MinerInfo, StratumStats, HashrateReconciliation, WatchdogStats) {
+	pool := PoolInfo{
+		URL:              s.cfg.UpstreamURL,
+		Host:             s.cfg.UpstreamHost,
+		Port:             s.cfg.UpstreamPort,
+		TLS:              s.cfg.UpstreamTLS,
+		AdvertisedFeePct: round4(s.cfg.PoolAdvertisedFeePct),
+	}
+
+	var binSHA *string
+	if s.cfg.MinerBinarySHA256 != "" {
+		v := s.cfg.MinerBinarySHA256
+		binSHA = &v
+	}
+
+	swName := s.softwareName
+	if swName == "" {
+		swName = "unknown"
+	}
+	swVer := s.softwareVersion
+	if swVer == "" {
+		swVer = "unknown"
+	}
+	ua := s.userAgent
+	if ua == "" {
+		ua = "unknown"
+	}
+	gpus := make([]string, len(s.gpuModels))
+	copy(gpus, s.gpuModels)
+
+	miner := MinerInfo{
+		ExpectedWallet:      s.cfg.ExpectedWallet,
+		WorkerName:          s.workerName,
+		UserAgent:           ua,
+		SoftwareName:        swName,
+		SoftwareVersion:     swVer,
+		ProcessName:         s.cfg.MinerProc,
+		BinarySHA256:        binSHA,
+		GPUModels:           gpus,
+		AdvertisedDevFeePct: round4(s.cfg.MinerAdvertisedDevFee),
+	}
+
+	var rtt RTTStats
+	if s.rttSamples > 0 {
+		rtt = RTTStats{
+			Samples: s.rttSamples,
+			Min:     round4(s.rttMinMS),
+			Avg:     round4(s.rttSumMS / float64(s.rttSamples)),
+			Max:     round4(s.rttMaxMS),
+			P95:     round4(percentile(s.rttRing, 95)),
+		}
+	}
+
+	alerts := make([]WalletSwitchAlert, len(s.walletAlerts))
+	copy(alerts, s.walletAlerts)
+
+	diffPerSec := 0.0
+	if elapsedSec > 0 {
+		diffPerSec = s.acceptedDiffSum / elapsedSec
+	}
+
+	proxyVerifiedHS := 0.0
+	if elapsedSec > 0 && s.acceptedWorkSum.Sign() > 0 {
+		workFloat, _ := new(big.Float).SetInt(s.acceptedWorkSum).Float64()
+		if !math.IsInf(workFloat, 0) && !math.IsNaN(workFloat) {
+			proxyVerifiedHS = workFloat / elapsedSec
+		}
+	}
+
+	stratumStats := StratumStats{
+		SessionsTotal:             s.sessionsTotal,
+		UpstreamReconnects:        s.upstreamReconnects,
+		NotifyJobsTotal:           s.notifyJobsTotal,
+		CleanJobsTotal:            s.cleanJobsTotal,
+		SharesSubmittedToProxy:    s.sharesSubmittedProxy,
+		SharesForwardedUpstream:   s.sharesForwarded,
+		SharesAccepted:            s.sharesAccepted,
+		SharesRejectedByPool:      s.sharesRejectedPool,
+		SharesDroppedStaleLocal:   s.sharesDroppedStale,
+		SharesDroppedDuplicateLoc: s.sharesDroppedDuplicate,
+		AcceptedDiffSum:           round4(s.acceptedDiffSum),
+		AcceptedWorkSum:           s.acceptedWorkSum.String(),
+		DiffPerSec:                round4(diffPerSec),
+		AckRTTMS:                  rtt,
+		WalletSwitchAlerts:        alerts,
+	}
+
+	recon := HashrateReconciliation{
+		ProxyVerifiedHS: round4(proxyVerifiedHS),
+		MinerAPISamples: s.minerAPISamples,
+	}
+	if s.minerAPISamples > 0 {
+		avgMiner := round4(s.minerHashSumHS / float64(s.minerAPISamples))
+		recon.MinerReportedHS = &avgMiner
+		if proxyVerifiedHS > 0 {
+			ratio := round4(avgMiner / proxyVerifiedHS)
+			infl := round4(((avgMiner - proxyVerifiedHS) / proxyVerifiedHS) * 100.0)
+			recon.MinerVsProxyRatio = &ratio
+			recon.MinerInflationPct = &infl
+		}
+	}
+	if s.poolAPISamples > 0 {
+		avgPool := round4(s.poolHashSumHS / float64(s.poolAPISamples))
+		recon.PoolReportedHS = &avgPool
+	}
+
+	wd := s.buildWatchdogLocked(elapsedSec)
+	return pool, miner, stratumStats, recon, wd
+}
+
+func (s *State) buildWatchdogLocked(elapsedSec float64) WatchdogStats {
+	dests := make([]BypassDestination, 0, len(s.bypassDests))
+	for _, d := range s.bypassDests {
+		dests = append(dests, BypassDestination{
+			RemoteAddr:  d.RemoteAddr,
+			FirstSeen:   d.FirstSeen,
+			LastSeen:    d.LastSeen,
+			ObservedSec: round4(d.ObservedSec),
+			Hits:        d.Hits,
+		})
+	}
+	sort.Slice(dests, func(i, j int) bool {
+		return dests[i].RemoteAddr < dests[j].RemoteAddr
+	})
+
+	pct := 0.0
+	if elapsedSec > 0 && s.bypassSec > 0 {
+		pct = (s.bypassSec / elapsedSec) * 100.0
+		if pct > 100 {
+			pct = 100
+		}
+	}
+	return WatchdogStats{
+		OS:                s.watchdogOS,
+		PollsTotal:        s.watchdogPolls,
+		PollIntervalSec:   round4(s.watchdogInterval.Seconds()),
+		BypassEventsCount: s.bypassEvents,
+		BypassDurationSec: round4(s.bypassSec),
+		BypassPct:         round4(pct),
+		Destinations:      dests,
+		LastError:         s.watchdogLastErr,
+	}
+}
+
+// ParseUserAgent splits typical Stratum User-Agent strings like "BzMiner/100.82" or "SRBMiner-MULTI/3.8.9".
+func ParseUserAgent(ua string) (name, version string) {
+	ua = strings.TrimSpace(ua)
+	if ua == "" {
+		return "", ""
+	}
+	for _, sep := range []string{"/", " "} {
+		if idx := strings.Index(ua, sep); idx > 0 {
+			name = strings.TrimSpace(ua[:idx])
+			version = strings.TrimPrefix(strings.TrimSpace(ua[idx+1:]), "v")
+			if sp := strings.IndexAny(version, " ()"); sp > 0 {
+				version = version[:sp]
+			}
+			return name, version
+		}
+	}
+	return ua, "unknown"
+}
+
+func percentile(samples []float64, p float64) float64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	cp := make([]float64, len(samples))
+	copy(cp, samples)
+	sort.Float64s(cp)
+	rank := int(math.Ceil((p/100.0)*float64(len(cp)))) - 1
+	if rank < 0 {
+		rank = 0
+	}
+	if rank >= len(cp) {
+		rank = len(cp) - 1
+	}
+	return cp[rank]
+}
+
+func round4(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	r := math.Round(v*1e4) / 1e4
+	if r == 0 {
+		return 0 // avoid -0.0
+	}
+	return r
+}

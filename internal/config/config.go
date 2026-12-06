@@ -1,0 +1,215 @@
+package config
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	Version          = "1.0.0"
+	DefaultListen    = "0.0.0.0:3333"
+	DefaultUpstream  = "stratum+tcp://prl.gpupool.org:3336"
+	DefaultWallet    = "prl1ppdrg3kh7226w5ttlrnj3jhxhwxl4arewhvgsjxu5d63vahudkneq4phzun"
+	DefaultAPIListen = "127.0.0.1:3334"
+	DefaultReportURL = "https://api.pearl.observer/v1/audits"
+	DefaultBzMiner   = "http://127.0.0.1:4014"
+	DefaultMinerProc = "bzminer"
+)
+
+// Config holds runtime settings for pearl-pool-proxy.
+type Config struct {
+	ListenAddr              string
+	ListenPort              int
+	UpstreamURL             string
+	UpstreamHost            string
+	UpstreamPort            int
+	UpstreamAddress         string
+	UpstreamTLS             bool
+	UpstreamTLSInsecure     bool
+	ExpectedWallet          string
+	APIListenAddr           string
+	APIPort                 int
+	ReportURL               string
+	BzMinerURL              string
+	BzMinerPort             int
+	PoolAPIURL              string
+	MinerProc               string
+	MinerBinPath            string
+	MinerBinarySHA256       string
+	AuditDuration           time.Duration
+	ReceiptDir              string
+	PoolAdvertisedFeePct    float64
+	MinerAdvertisedDevFee   float64
+	BlockUnauthorizedWallet bool
+	WatchdogInterval        time.Duration
+	BzMinerInterval         time.Duration
+	DisableWatchdog         bool
+	DisableBzMiner          bool
+	ShowVersion             bool
+}
+
+// Parse parses CLI flags into a validated Config.
+func Parse(args []string) (*Config, error) {
+	fs := flag.NewFlagSet("pearl-pool-proxy", flag.ContinueOnError)
+	cfg := &Config{}
+
+	fs.StringVar(&cfg.ListenAddr, "listen", DefaultListen, "Local Stratum V1 listen address (host:port)")
+	fs.StringVar(&cfg.UpstreamURL, "upstream", DefaultUpstream, "Upstream Stratum V1 URL (stratum+tcp://, stratum+ssl://, or host:port)")
+	fs.BoolVar(&cfg.UpstreamTLSInsecure, "upstream-tls-insecure", false, "Skip TLS certificate verification for upstream stratum+ssl:// connections")
+	fs.StringVar(&cfg.ExpectedWallet, "wallet", DefaultWallet, "Expected PRL wallet address audited on every mining.authorize")
+	fs.StringVar(&cfg.APIListenAddr, "api-listen", DefaultAPIListen, "Local MCP & HTTP audit API listen address (host:port)")
+	fs.StringVar(&cfg.ReportURL, "report-url", DefaultReportURL, "Pearl Observer audit receipt ingestion endpoint")
+	fs.StringVar(&cfg.BzMinerURL, "bzminer-url", DefaultBzMiner, "BzMiner local HTTP API base URL (/api/snapshot with /status fallback)")
+	fs.StringVar(&cfg.PoolAPIURL, "pool-api-url", "", "Optional pool HTTP telemetry endpoint for 3-way pool hashrate reconciliation")
+	fs.StringVar(&cfg.MinerProc, "miner-proc", DefaultMinerProc, "Miner process name substring watched by the OS socket watchdog")
+	fs.StringVar(&cfg.MinerBinPath, "miner-bin", "", "Optional path to the miner executable for SHA-256 binary attestation")
+	fs.DurationVar(&cfg.AuditDuration, "audit-duration", 0, "Optional scheduled audit duration (e.g. 1h) after which a receipt is persisted and submitted automatically")
+	fs.StringVar(&cfg.ReceiptDir, "receipt-dir", ".", "Directory where audit_receipt_<id>.json files are saved")
+	fs.Float64Var(&cfg.PoolAdvertisedFeePct, "pool-fee-pct", 1.0, "Advertised upstream pool fee percentage recorded in audit receipts")
+	fs.Float64Var(&cfg.MinerAdvertisedDevFee, "miner-devfee-pct", 2.0, "Advertised miner software devfee percentage recorded in audit receipts")
+	fs.BoolVar(&cfg.BlockUnauthorizedWallet, "block-unauthorized-wallet", false, "Reject mining.authorize attempts whose wallet does not match --wallet (default: observe and flag)")
+	fs.DurationVar(&cfg.WatchdogInterval, "watchdog-interval", 5*time.Second, "Polling interval for the OS socket bypass watchdog")
+	fs.DurationVar(&cfg.BzMinerInterval, "bzminer-interval", 10*time.Second, "Polling interval for the BzMiner local API")
+	fs.BoolVar(&cfg.DisableWatchdog, "no-watchdog", false, "Disable OS socket watchdog")
+	fs.BoolVar(&cfg.DisableBzMiner, "no-bzminer", false, "Disable BzMiner local HTTP API poller")
+	fs.BoolVar(&cfg.ShowVersion, "version", false, "Print version and exit")
+
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if cfg.ShowVersion {
+		return cfg, nil
+	}
+
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func (c *Config) validate() error {
+	_, lp, err := net.SplitHostPort(c.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid --listen %q: %w", c.ListenAddr, err)
+	}
+	listenPort, err := strconv.Atoi(lp)
+	if err != nil || listenPort < 0 || listenPort > 65535 {
+		return fmt.Errorf("invalid --listen port %q", lp)
+	}
+	c.ListenPort = listenPort
+
+	_, ap, err := net.SplitHostPort(c.APIListenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid --api-listen %q: %w", c.APIListenAddr, err)
+	}
+	apiPort, err := strconv.Atoi(ap)
+	if err != nil || apiPort < 0 || apiPort > 65535 {
+		return fmt.Errorf("invalid --api-listen port %q", ap)
+	}
+	c.APIPort = apiPort
+
+	host, port, useTLS, normalizedURL, err := ParseUpstreamURL(c.UpstreamURL)
+	if err != nil {
+		return fmt.Errorf("invalid --upstream %q: %w", c.UpstreamURL, err)
+	}
+	c.UpstreamHost = host
+	c.UpstreamPort = port
+	c.UpstreamAddress = net.JoinHostPort(host, strconv.Itoa(port))
+	c.UpstreamTLS = useTLS
+	c.UpstreamURL = normalizedURL
+
+	c.ExpectedWallet = strings.TrimSpace(c.ExpectedWallet)
+	if c.ExpectedWallet == "" {
+		return errors.New("--wallet cannot be empty")
+	}
+
+	if c.BzMinerURL != "" {
+		if u, err := url.Parse(c.BzMinerURL); err == nil && u.Port() != "" {
+			if p, err := strconv.Atoi(u.Port()); err == nil {
+				c.BzMinerPort = p
+			}
+		}
+	}
+
+	if c.WatchdogInterval <= 0 {
+		c.WatchdogInterval = 5 * time.Second
+	}
+	if c.BzMinerInterval <= 0 {
+		c.BzMinerInterval = 10 * time.Second
+	}
+	if c.ReceiptDir == "" {
+		c.ReceiptDir = "."
+	}
+
+	if c.MinerBinPath != "" {
+		sum, err := FileSHA256(c.MinerBinPath)
+		if err != nil {
+			return fmt.Errorf("attest --miner-bin %q: %w", c.MinerBinPath, err)
+		}
+		c.MinerBinarySHA256 = sum
+	}
+	return nil
+}
+
+// ParseUpstreamURL parses stratum+tcp://, stratum+ssl://, stratum+tls://, tcp://, tls://, or bare host:port.
+func ParseUpstreamURL(raw string) (host string, port int, useTLS bool, normalized string, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", 0, false, "", errors.New("empty upstream URL")
+	}
+	scheme := "stratum+tcp"
+	rest := raw
+	if idx := strings.Index(raw, "://"); idx >= 0 {
+		scheme = strings.ToLower(raw[:idx])
+		rest = raw[idx+3:]
+	}
+	switch scheme {
+	case "stratum+tcp", "tcp", "stratum":
+		useTLS = false
+		scheme = "stratum+tcp"
+	case "stratum+ssl", "stratum+tls", "ssl", "tls":
+		useTLS = true
+		scheme = "stratum+ssl"
+	default:
+		return "", 0, false, "", fmt.Errorf("unsupported scheme %q", scheme)
+	}
+
+	rest = strings.TrimSuffix(rest, "/")
+	h, pStr, err := net.SplitHostPort(rest)
+	if err != nil {
+		return "", 0, false, "", err
+	}
+	if h == "" {
+		return "", 0, false, "", errors.New("missing upstream host")
+	}
+	p, err := strconv.Atoi(pStr)
+	if err != nil || p < 1 || p > 65535 {
+		return "", 0, false, "", fmt.Errorf("invalid port %q", pStr)
+	}
+	normalized = fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(h, strconv.Itoa(p)))
+	return h, p, useTLS, normalized, nil
+}
+
+// FileSHA256 computes the lowercase hex SHA-256 digest of a file on disk.
+func FileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
