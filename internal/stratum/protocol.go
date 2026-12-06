@@ -141,20 +141,30 @@ func BuildLocalError(reqID json.RawMessage, code int, reason string) []byte {
 	return append(b, '\n')
 }
 
-// ExtractSubscribeUserAgent returns params[0] from mining.subscribe if present.
+// ExtractSubscribeUserAgent returns params[0] from mining.subscribe (or agent/user_agent keys in object params).
 func ExtractSubscribeUserAgent(params json.RawMessage) string {
 	var arr []any
 	if err := json.Unmarshal(params, &arr); err == nil && len(arr) > 0 {
 		if ua, ok := arr[0].(string); ok {
 			return strings.TrimSpace(ua)
 		}
+		if obj, ok := arr[0].(map[string]any); ok {
+			if ua := extractAgentFromMap(obj); ua != "" {
+				return ua
+			}
+		}
 	}
 	var obj map[string]any
 	if err := json.Unmarshal(params, &obj); err == nil {
-		for _, k := range []string{"agent", "user_agent", "miner"} {
-			if ua, ok := obj[k].(string); ok && strings.TrimSpace(ua) != "" {
-				return strings.TrimSpace(ua)
-			}
+		return extractAgentFromMap(obj)
+	}
+	return ""
+}
+
+func extractAgentFromMap(obj map[string]any) string {
+	for _, k := range []string{"agent", "user_agent", "userAgent", "miner", "client"} {
+		if ua, ok := obj[k].(string); ok && strings.TrimSpace(ua) != "" {
+			return strings.TrimSpace(ua)
 		}
 	}
 	return ""
@@ -246,47 +256,42 @@ func ExtractTarget(params json.RawMessage) (string, bool) {
 
 // NotifyInfo contains normalized job metadata extracted from mining.notify.
 type NotifyInfo struct {
-	JobID      string
-	CleanJobs  bool
-	TargetHex  string
-	Difficulty float64
+	JobID         string
+	CleanJobs     bool
+	TargetHex     string
+	Difficulty    float64
+	Height        int64
+	PrevBlockHash string
 }
 
-// ExtractNotify parses both GPUpool object mining.notify and classic Stratum V1 array mining.notify.
+// ExtractNotify parses GPUpool object mining.notify, array-wrapped object notify,
+// and classic Stratum V1 positional array mining.notify.
 func ExtractNotify(params json.RawMessage) (NotifyInfo, bool) {
 	var obj map[string]any
 	if err := json.Unmarshal(params, &obj); err == nil {
-		jobID, _ := obj["job_id"].(string)
-		if jobID == "" {
-			jobID, _ = obj["id"].(string)
-		}
-		if jobID == "" {
-			return NotifyInfo{}, false
-		}
-		info := NotifyInfo{JobID: jobID}
-		if clean, ok := obj["clean_jobs"].(bool); ok {
-			info.CleanJobs = clean
-		}
-		if tgt, ok := obj["target"].(string); ok {
-			if norm, valid := normalizeTargetHex(tgt); valid {
-				info.TargetHex = norm
-			}
-		}
-		if d, ok := asPositiveFloat(obj["difficulty"]); ok {
-			info.Difficulty = d
-		}
-		return info, true
+		return extractNotifyObject(obj)
 	}
 
 	var arr []any
 	if err := json.Unmarshal(params, &arr); err == nil && len(arr) > 0 {
+		// Handle 1-element array wrapping a Pearl object notification: [{"job_id": ..., "clean_jobs": true}]
+		if len(arr) == 1 {
+			if wrapped, ok := arr[0].(map[string]any); ok {
+				return extractNotifyObject(wrapped)
+			}
+		}
 		jobID, ok := arr[0].(string)
 		if !ok || jobID == "" {
 			return NotifyInfo{}, false
 		}
 		info := NotifyInfo{JobID: jobID}
+		if len(arr) > 1 {
+			if prev, ok := arr[1].(string); ok && len(prev) == 64 {
+				info.PrevBlockHash = strings.ToLower(prev)
+			}
+		}
 		// Standard Stratum V1 puts clean_jobs boolean at the end (or after job fields).
-		if b, isBool := arr[len(arr)-1].(bool); isBool {
+		if b, isBool := asBoolFlexible(arr[len(arr)-1]); isBool {
 			info.CleanJobs = b
 		} else {
 			for i := len(arr) - 1; i >= 1; i-- {
@@ -300,6 +305,65 @@ func ExtractNotify(params json.RawMessage) (NotifyInfo, bool) {
 	}
 
 	return NotifyInfo{}, false
+}
+
+func extractNotifyObject(obj map[string]any) (NotifyInfo, bool) {
+	jobID, _ := obj["job_id"].(string)
+	if jobID == "" {
+		jobID, _ = obj["id"].(string)
+	}
+	if jobID == "" {
+		return NotifyInfo{}, false
+	}
+	info := NotifyInfo{JobID: jobID}
+	for _, k := range []string{"clean_jobs", "clean", "cleanJobs", "clean_job"} {
+		if raw, exists := obj[k]; exists {
+			if b, ok := asBoolFlexible(raw); ok {
+				info.CleanJobs = b
+				break
+			}
+		}
+	}
+	if tgt, ok := obj["target"].(string); ok {
+		if norm, valid := normalizeTargetHex(tgt); valid {
+			info.TargetHex = norm
+		}
+	}
+	if d, ok := asPositiveFloat(obj["difficulty"]); ok {
+		info.Difficulty = d
+	}
+	for _, hk := range []string{"height", "block_height", "blockHeight"} {
+		if h, ok := asPositiveFloat(obj[hk]); ok {
+			info.Height = int64(h)
+			break
+		}
+	}
+	if prev, ok := obj["previousblockhash"].(string); ok && len(prev) == 64 {
+		info.PrevBlockHash = strings.ToLower(prev)
+	} else if prev, ok := obj["prevhash"].(string); ok && len(prev) == 64 {
+		info.PrevBlockHash = strings.ToLower(prev)
+	} else if hdr, ok := obj["header"].(string); ok && len(hdr) >= 72 {
+		// Pearl's 76-byte incomplete header layout: version(4B = 8 hex) || prevBlockHash(32B = 64 hex) || merkle(32B) || time(4B) || bits(4B).
+		info.PrevBlockHash = strings.ToLower(hdr[8:72])
+	}
+	return info, true
+}
+
+func asBoolFlexible(v any) (bool, bool) {
+	switch b := v.(type) {
+	case bool:
+		return b, true
+	case float64:
+		return b != 0, true
+	case string:
+		switch strings.ToLower(strings.TrimSpace(b)) {
+		case "true", "1", "yes":
+			return true, true
+		case "false", "0", "no":
+			return false, true
+		}
+	}
+	return false, false
 }
 
 // SubmitInfo contains normalized fields from mining.submit for stale & duplicate detection.

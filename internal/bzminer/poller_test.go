@@ -83,4 +83,47 @@ func TestPollerSnapshotPrimaryAndStatusFallback(t *testing.T) {
 			t.Fatalf("expected miner_reported_hs populated, got %+v", snap.HashrateReconciliation)
 		}
 	})
+
+	t.Run("snapshot_merges_missing_version_power_latency_from_status", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/snapshot":
+				// Simulates /api/snapshot returning hashrate without version, power, or latency.
+				_, _ = w.Write([]byte(`{
+					"pools": [{"algo": "pearl", "hashrate": 61000000000000.0, "valid_solutions": 12}],
+					"gpus": [{"name": "NVIDIA GeForce RTX 5060 Laptop GPU"}]
+				}`))
+			case "/status":
+				// /status supplies bzminer_version, device power (72.4w), and average_latency (348ms).
+				_, _ = w.Write([]byte(`{
+					"bzminer_version": "100.82",
+					"pools": [{"algorithm": "pearl", "hashrate": 61000000000000.0, "average_latency": "348ms"}],
+					"devices": [{"name": "NVIDIA GeForce RTX 5060 Laptop GPU", "power": "72.4w"}]
+				}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cfg, _ := config.Parse([]string{"--no-watchdog", "--bzminer-url", srv.URL})
+		state := audit.NewState(cfg)
+		p := NewPoller(srv.URL, "", time.Second, state, nil)
+		sample, err := p.FetchOnce(context.Background())
+		if err != nil {
+			t.Fatalf("FetchOnce merge: %v", err)
+		}
+		if sample.Version != "100.82" || sample.PowerWatts != 72.4 || sample.AverageLatencyMS != 348.0 {
+			t.Fatalf("expected merged version=100.82 power=72.4 latency=348, got %+v", sample)
+		}
+		state.RecordBzMinerSample(sample)
+		snap := state.LiveSnapshot(time.Now().UTC())
+		if snap.Miner.SoftwareName != "BzMiner" || snap.Miner.SoftwareVersion != "100.82" || snap.Miner.UserAgent != "BzMiner/100.82" {
+			t.Fatalf("expected BzMiner/100.82 identification, got %+v", snap.Miner)
+		}
+		if snap.MinerLatestAPI == nil || snap.MinerLatestAPI.PowerWatts != 72.4 || snap.MinerLatestAPI.AverageLatencyMS != 348.0 {
+			t.Fatalf("expected power=72.4 and latency=348 in MinerLatestAPI, got %+v", snap.MinerLatestAPI)
+		}
+	})
 }

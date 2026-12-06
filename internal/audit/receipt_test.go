@@ -33,6 +33,9 @@ func TestReceiptCanonicalSHA256AndTamperDetection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildReceipt: %v", err)
 	}
+	if rec.Miner.AdvertisedDevFeePct != 1.0 {
+		t.Fatalf("expected default advertised_devfee_pct=1.0 for BzMiner Pearl, got %v", rec.Miner.AdvertisedDevFeePct)
+	}
 	if rec.SchemaVersion != SchemaVersion {
 		t.Fatalf("expected schema %s, got %s", SchemaVersion, rec.SchemaVersion)
 	}
@@ -69,8 +72,9 @@ func TestCanonicalJSONGoldenCrossLanguageVector(t *testing.T) {
 		"started_at": 1796520000,
 		"captured_at": 1796523600,
 		"duration_sec": 3600,
+		"active_mining_sec": 3600,
 		"pool": {"url":"stratum+tcp://prl.gpupool.org:3336","host":"prl.gpupool.org","port":3336,"tls":false,"advertised_fee_pct":1},
-		"miner": {"expected_wallet":"prl1ppdrg3kh7226w5ttlrnj3jhxhwxl4arewhvgsjxu5d63vahudkneq4phzun","worker_name":"rig01","user_agent":"BzMiner/100.82","software_name":"BzMiner","software_version":"100.82","process_name":"bzminer","binary_sha256":null,"gpu_models":["AMD Radeon AI PRO R9700"],"advertised_devfee_pct":2},
+		"miner": {"expected_wallet":"prl1ppdrg3kh7226w5ttlrnj3jhxhwxl4arewhvgsjxu5d63vahudkneq4phzun","worker_name":"rig01","user_agent":"BzMiner/100.82","software_name":"BzMiner","software_version":"100.82","process_name":"bzminer","binary_sha256":null,"gpu_models":["AMD Radeon AI PRO R9700"],"advertised_devfee_pct":1},
 		"stratum": {"sessions_total":1,"upstream_reconnects":0,"notify_jobs_total":10,"clean_jobs_total":4,"shares_submitted_to_proxy":100,"shares_forwarded_upstream":98,"shares_accepted":97,"shares_rejected_by_pool":1,"shares_dropped_stale_local":2,"shares_dropped_duplicate_local":0,"accepted_diff_sum":100000.5,"accepted_work_sum":"429505430816415","diff_per_sec":27.7779,"ack_rtt_ms":{"samples":98,"min":35.1,"avg":41.25,"max":82.4,"p95":51.2},"wallet_switch_alerts":[]},
 		"hashrate_reconciliation": {"proxy_verified_hs":119307064115.6708,"miner_reported_hs":120500000000,"pool_reported_hs":null,"miner_api_samples":60,"miner_vs_proxy_ratio":1.01,"miner_inflation_pct":1},
 		"devfee_watchdog": {"os":"windows","polls_total":720,"poll_interval_sec":5,"bypass_events_count":0,"bypass_duration_sec":0,"bypass_pct":0,"destinations":[]}
@@ -80,13 +84,39 @@ func TestCanonicalJSONGoldenCrossLanguageVector(t *testing.T) {
 		t.Fatalf("ComputeRawReceiptSHA256: %v", err)
 	}
 	// Same fixture with different key ordering and whitespace must yield the exact same digest.
-	reordered := `{"devfee_watchdog":{"destinations":[],"bypass_pct":0,"bypass_duration_sec":0,"bypass_events_count":0,"poll_interval_sec":5,"polls_total":720,"os":"windows"},"receipt_sha256":"ignored","schema_version":"pearl.audit.v1","receipt_id":"0123456789abcdef0123456789abcdef","proxy_version":"1.0.0","started_at":1796520000,"captured_at":1796523600,"duration_sec":3600,"pool":{"advertised_fee_pct":1,"tls":false,"port":3336,"host":"prl.gpupool.org","url":"stratum+tcp://prl.gpupool.org:3336"},"miner":{"advertised_devfee_pct":2,"gpu_models":["AMD Radeon AI PRO R9700"],"binary_sha256":null,"process_name":"bzminer","software_version":"100.82","software_name":"BzMiner","user_agent":"BzMiner/100.82","worker_name":"rig01","expected_wallet":"prl1ppdrg3kh7226w5ttlrnj3jhxhwxl4arewhvgsjxu5d63vahudkneq4phzun"},"stratum":{"wallet_switch_alerts":[],"ack_rtt_ms":{"p95":51.2,"max":82.4,"avg":41.25,"min":35.1,"samples":98},"diff_per_sec":27.7779,"accepted_work_sum":"429505430816415","accepted_diff_sum":100000.5,"shares_dropped_duplicate_local":0,"shares_dropped_stale_local":2,"shares_rejected_by_pool":1,"shares_accepted":97,"shares_forwarded_upstream":98,"shares_submitted_to_proxy":100,"clean_jobs_total":4,"notify_jobs_total":10,"upstream_reconnects":0,"sessions_total":1},"hashrate_reconciliation":{"miner_inflation_pct":1,"miner_vs_proxy_ratio":1.01,"miner_api_samples":60,"pool_reported_hs":null,"miner_reported_hs":120500000000,"proxy_verified_hs":119307064115.6708}}`
+	reordered := `{"devfee_watchdog":{"destinations":[],"bypass_pct":0,"bypass_duration_sec":0,"bypass_events_count":0,"poll_interval_sec":5,"polls_total":720,"os":"windows"},"receipt_sha256":"ignored","schema_version":"pearl.audit.v1","receipt_id":"0123456789abcdef0123456789abcdef","proxy_version":"1.0.0","started_at":1796520000,"captured_at":1796523600,"duration_sec":3600,"active_mining_sec":3600,"pool":{"advertised_fee_pct":1,"tls":false,"port":3336,"host":"prl.gpupool.org","url":"stratum+tcp://prl.gpupool.org:3336"},"miner":{"advertised_devfee_pct":1,"gpu_models":["AMD Radeon AI PRO R9700"],"binary_sha256":null,"process_name":"bzminer","software_version":"100.82","software_name":"BzMiner","user_agent":"BzMiner/100.82","worker_name":"rig01","expected_wallet":"prl1ppdrg3kh7226w5ttlrnj3jhxhwxl4arewhvgsjxu5d63vahudkneq4phzun"},"stratum":{"wallet_switch_alerts":[],"ack_rtt_ms":{"p95":51.2,"max":82.4,"avg":41.25,"min":35.1,"samples":98},"diff_per_sec":27.7779,"accepted_work_sum":"429505430816415","accepted_diff_sum":100000.5,"shares_dropped_duplicate_local":0,"shares_dropped_stale_local":2,"shares_rejected_by_pool":1,"shares_accepted":97,"shares_forwarded_upstream":98,"shares_submitted_to_proxy":100,"clean_jobs_total":4,"notify_jobs_total":10,"upstream_reconnects":0,"sessions_total":1},"hashrate_reconciliation":{"miner_inflation_pct":1,"miner_vs_proxy_ratio":1.01,"miner_api_samples":60,"pool_reported_hs":null,"miner_reported_hs":120500000000,"proxy_verified_hs":119307064115.6708}}`
 	digest2, err := ComputeRawReceiptSHA256([]byte(reordered))
 	if err != nil {
 		t.Fatalf("ComputeRawReceiptSHA256 reordered: %v", err)
 	}
 	if digest1 != digest2 {
 		t.Fatalf("canonical digest mismatch across key orders: %s != %s", digest1, digest2)
+	}
+}
+
+func TestActiveMiningSecDenominatorExcludesIdleTime(t *testing.T) {
+	cfg, _ := config.Parse([]string{"--no-watchdog", "--no-bzminer"})
+	state := NewState(cfg)
+	t0 := state.StartedAt()
+
+	// Proxy sits idle for 50s before a miner connects for 10s.
+	state.OnSessionStartAt(t0.Add(50 * time.Second))
+	state.RecordShareAck(true, 40*time.Millisecond, 1000.0, big.NewInt(1_000_000_000))
+	state.RecordWatchdogPoll(t0.Add(55*time.Second), 2*time.Second, []string{"172.255.125.146:1200"}, nil)
+
+	snap := state.LiveSnapshot(t0.Add(60 * time.Second))
+	if snap.UptimeSec != 60 || snap.ActiveMiningSec != 10 {
+		t.Fatalf("expected uptime=60s active_mining_sec=10s, got uptime=%d active=%d", snap.UptimeSec, snap.ActiveMiningSec)
+	}
+	// Must divide by active_mining_sec (10s), NOT uptime_sec (60s).
+	if snap.Stratum.DiffPerSec != 100.0 {
+		t.Fatalf("expected diff_per_sec=100.0 (1000/10s), got %v", snap.Stratum.DiffPerSec)
+	}
+	if snap.HashrateReconciliation.ProxyVerifiedHS != 100_000_000.0 {
+		t.Fatalf("expected proxy_verified_hs=1e8 (1e9/10s), got %v", snap.HashrateReconciliation.ProxyVerifiedHS)
+	}
+	if snap.DevFeeWatchdog.BypassPct != 20.0 {
+		t.Fatalf("expected bypass_pct=20.0 (2s/10s), got %v", snap.DevFeeWatchdog.BypassPct)
 	}
 }
 

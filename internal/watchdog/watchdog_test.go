@@ -2,6 +2,8 @@ package watchdog
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -109,5 +111,49 @@ func TestWatchdogBypassAccumulation(t *testing.T) {
 	}
 	if len(stats.Destinations) != 1 || stats.Destinations[0].Hits != 3 || stats.Destinations[0].ObservedSec != 15.0 {
 		t.Fatalf("unexpected destinations: %+v", stats.Destinations)
+	}
+}
+
+type stubExeResolver struct {
+	path string
+}
+
+func (s stubExeResolver) ResolvePath(_ context.Context, _ int) (string, error) {
+	return s.path, nil
+}
+
+func TestWatchdogAutoAttestsRunningMinerBinary(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "bzminer_v100.82_windows")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	fakeBin := filepath.Join(dir, "bzminer.exe")
+	if err := os.WriteFile(fakeBin, []byte("fake-bzminer-binary-bytes"), 0o644); err != nil {
+		t.Fatalf("write fake bin: %v", err)
+	}
+	wantSHA, err := config.FileSHA256(fakeBin)
+	if err != nil {
+		t.Fatalf("FileSHA256: %v", err)
+	}
+
+	cfg, _ := config.Parse([]string{"--listen", "0.0.0.0:3333"})
+	state := audit.NewState(cfg)
+	wd := NewWatchdog("bzminer", 3333, 3334, 4014, 5*time.Second, state, nil)
+	wd.SetScanner(&stubScanner{
+		results: [][]SocketRecord{
+			{{PID: 7777, Process: "bzminer.exe", LocalAddr: "127.0.0.1:50000", RemoteAddr: "127.0.0.1:3333", State: "ESTABLISHED"}},
+		},
+	})
+	wd.SetExePathResolver(stubExeResolver{path: fakeBin})
+
+	if _, err := wd.ScanOnce(context.Background()); err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+	snap := state.LiveSnapshot(time.Now().UTC())
+	if snap.Miner.BinarySHA256 == nil || *snap.Miner.BinarySHA256 != wantSHA {
+		t.Fatalf("expected auto-attested binary_sha256=%s, got %v", wantSHA, snap.Miner.BinarySHA256)
+	}
+	if snap.Miner.SoftwareName != "BzMiner" || snap.Miner.SoftwareVersion != "100.82" {
+		t.Fatalf("expected inferred BzMiner/100.82 from path, got %+v", snap.Miner)
 	}
 }

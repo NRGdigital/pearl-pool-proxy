@@ -98,7 +98,7 @@ Invoke-RestMethod http://127.0.0.1:3334/audit/live
 | `--audit-duration` | `0` | Optional duration (e.g. `1h`) for scheduled receipt save & POST |
 | `--receipt-dir` | `.` | Directory for `audit_receipt_<id>.json` files |
 | `--pool-fee-pct` | `1.0` | Advertised pool fee % recorded in receipts |
-| `--miner-devfee-pct` | `2.0` | Advertised miner devfee % recorded in receipts |
+| `--miner-devfee-pct` | `1.0` | Advertised miner devfee % recorded in receipts (BzMiner Pearl default: `1%`) |
 | `--block-unauthorized-wallet` | `false` | Reject mismatched `mining.authorize` locally instead of observe-only |
 | `--watchdog-interval` | `5s` | OS socket watchdog scan cadence |
 | `--bzminer-interval` | `10s` | BzMiner API poll cadence |

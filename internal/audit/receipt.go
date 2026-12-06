@@ -31,6 +31,7 @@ type Receipt struct {
 	StartedAt              int64                  `json:"started_at"`
 	CapturedAt             int64                  `json:"captured_at"`
 	DurationSec            int64                  `json:"duration_sec"`
+	ActiveMiningSec        int64                  `json:"active_mining_sec"`
 	Pool                   PoolInfo               `json:"pool"`
 	Miner                  MinerInfo              `json:"miner"`
 	Stratum                StratumStats           `json:"stratum"`
@@ -42,15 +43,13 @@ type Receipt struct {
 func (s *State) BuildReceipt(now time.Time) (*Receipt, error) {
 	s.mu.RLock()
 	nowUTC := now.UTC()
-	elapsed := nowUTC.Sub(s.startedAt).Seconds()
-	if elapsed < 1 {
-		elapsed = 1
-	}
+	activeSec := s.activeMiningSecondsLocked(nowUTC)
+	denom := s.effectiveMiningSecondsLocked(nowUTC)
 	durationSec := int64(nowUTC.Sub(s.startedAt).Seconds())
 	if durationSec < 0 {
 		durationSec = 0
 	}
-	pool, miner, stratumStats, recon, wd := s.buildCoreLocked(elapsed)
+	pool, miner, stratumStats, recon, wd := s.buildCoreLocked(denom)
 	// Strip transient operational LastError from canonical signed receipt.
 	wd.LastError = ""
 	startedUnix := s.startedAt.Unix()
@@ -67,6 +66,7 @@ func (s *State) BuildReceipt(now time.Time) (*Receipt, error) {
 		StartedAt:              startedUnix,
 		CapturedAt:             nowUTC.Unix(),
 		DurationSec:            durationSec,
+		ActiveMiningSec:        int64(math.Round(activeSec)),
 		Pool:                   pool,
 		Miner:                  miner,
 		Stratum:                stratumStats,

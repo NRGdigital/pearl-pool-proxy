@@ -7,14 +7,19 @@ import (
 	"io"
 	"log"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/NRGdigital/pearl-pool-proxy/internal/audit"
+	"github.com/NRGdigital/pearl-pool-proxy/internal/config"
 )
 
 // SocketRecord represents one active outbound TCP socket owned by a miner process.
@@ -31,6 +36,11 @@ type Scanner interface {
 	Scan(ctx context.Context, procFilter string) ([]SocketRecord, error)
 }
 
+// ExePathResolver resolves a running PID to its executable file path on disk for binary SHA-256 attestation.
+type ExePathResolver interface {
+	ResolvePath(ctx context.Context, pid int) (string, error)
+}
+
 // Watchdog periodically scans OS TCP sockets owned by the miner process and flags outbound
 // connections that bypass the local pearl-pool-proxy port.
 type Watchdog struct {
@@ -40,8 +50,13 @@ type Watchdog struct {
 	localIPs     map[string]struct{}
 	interval     time.Duration
 	scanner      Scanner
+	resolver     ExePathResolver
 	state        *audit.State
 	logger       *log.Logger
+
+	attestMu        sync.Mutex
+	triedPIDs       map[int]bool
+	cachedPathSHA   map[string]string
 }
 
 // NewWatchdog creates a cross-platform socket watchdog.
@@ -59,14 +74,17 @@ func NewWatchdog(procFilter string, proxyPort, apiPort, bzMinerPort int, interva
 		}
 	}
 	return &Watchdog{
-		procFilter:   strings.TrimSpace(procFilter),
-		proxyPort:    proxyPort,
-		ignoredPorts: ignored,
-		localIPs:     discoverLocalIPs(),
-		interval:     interval,
-		scanner:      osScanner{},
-		state:        state,
-		logger:       logger,
+		procFilter:    strings.TrimSpace(procFilter),
+		proxyPort:     proxyPort,
+		ignoredPorts:  ignored,
+		localIPs:      discoverLocalIPs(),
+		interval:      interval,
+		scanner:       osScanner{},
+		resolver:      osExeResolver{},
+		state:         state,
+		logger:        logger,
+		triedPIDs:     make(map[int]bool),
+		cachedPathSHA: make(map[string]string),
 	}
 }
 
@@ -74,6 +92,13 @@ func NewWatchdog(procFilter string, proxyPort, apiPort, bzMinerPort int, interva
 func (w *Watchdog) SetScanner(sc Scanner) {
 	if sc != nil {
 		w.scanner = sc
+	}
+}
+
+// SetExePathResolver overrides PID->executable resolution (intended for tests).
+func (w *Watchdog) SetExePathResolver(res ExePathResolver) {
+	if res != nil {
+		w.resolver = res
 	}
 }
 
@@ -92,7 +117,8 @@ func (w *Watchdog) Run(ctx context.Context) {
 	}
 }
 
-// ScanOnce runs an immediate OS socket scan, updates audit State, and returns active bypass records.
+// ScanOnce runs an immediate OS socket scan, auto-attests the miner binary SHA-256 when omitted,
+// updates audit State, and returns active bypass records.
 func (w *Watchdog) ScanOnce(ctx context.Context) ([]SocketRecord, error) {
 	now := time.Now().UTC()
 	if w.procFilter == "" {
@@ -103,6 +129,10 @@ func (w *Watchdog) ScanOnce(ctx context.Context) ([]SocketRecord, error) {
 	if err != nil {
 		w.state.RecordWatchdogPoll(now, w.interval, nil, err)
 		return nil, err
+	}
+
+	if len(recs) > 0 {
+		w.maybeAttestRunningBinary(ctx, recs)
 	}
 
 	bypasses := w.FilterBypassSockets(recs)
@@ -117,6 +147,78 @@ func (w *Watchdog) ScanOnce(ctx context.Context) ([]SocketRecord, error) {
 	}
 	w.state.RecordWatchdogPoll(now, w.interval, addrs, nil)
 	return bypasses, nil
+}
+
+func (w *Watchdog) maybeAttestRunningBinary(ctx context.Context, recs []SocketRecord) {
+	if w.state.HasBinarySHA256() || w.resolver == nil {
+		return
+	}
+	for _, r := range recs {
+		if r.PID <= 0 {
+			continue
+		}
+		w.attestMu.Lock()
+		alreadyTried := w.triedPIDs[r.PID]
+		if !alreadyTried {
+			w.triedPIDs[r.PID] = true
+		}
+		w.attestMu.Unlock()
+		if alreadyTried {
+			continue
+		}
+
+		exePath, err := w.resolver.ResolvePath(ctx, r.PID)
+		if err != nil || strings.TrimSpace(exePath) == "" {
+			continue
+		}
+		exePath = strings.TrimSpace(exePath)
+
+		w.attestMu.Lock()
+		sha, cached := w.cachedPathSHA[exePath]
+		w.attestMu.Unlock()
+		if !cached {
+			sum, err := config.FileSHA256(exePath)
+			if err != nil {
+				continue
+			}
+			sha = sum
+			w.attestMu.Lock()
+			w.cachedPathSHA[exePath] = sha
+			w.attestMu.Unlock()
+		}
+
+		hintName, hintVer := InferMinerFromPath(exePath, r.Process)
+		w.state.SetDetectedBinaryAttestation(sha, hintName, hintVer)
+		w.logger.Printf("[watchdog] auto-attested miner binary pid=%d path=%s sha256=%s", r.PID, exePath, sha)
+		return
+	}
+}
+
+var pathVersionRe = regexp.MustCompile(`(?i)(?:bzminer|srbminer|lpminer|rigel|lolminer|t-rex)[-_ ]*v?(\d+\.\d+(?:\.\d+)?)`)
+
+// InferMinerFromPath derives a fallback software name and version hint from the executable path/name
+// (e.g. "...\bzminer_v100.82_windows\bzminer.exe" -> "BzMiner", "100.82").
+func InferMinerFromPath(exePath, procName string) (name, version string) {
+	lower := strings.ToLower(exePath + " " + procName)
+	switch {
+	case strings.Contains(lower, "bzminer"):
+		name = "BzMiner"
+	case strings.Contains(lower, "srbminer"):
+		name = "SRBMiner-MULTI"
+	case strings.Contains(lower, "lpminer"):
+		name = "lpminer"
+	case strings.Contains(lower, "rigel"):
+		name = "Rigel"
+	default:
+		base := strings.TrimSuffix(filepath.Base(exePath), filepath.Ext(exePath))
+		if base != "" && base != "." {
+			name = base
+		}
+	}
+	if m := pathVersionRe.FindStringSubmatch(exePath); len(m) == 2 {
+		version = m[1]
+	}
+	return name, version
 }
 
 // FilterBypassSockets removes loopback traffic and local proxy/API sockets, returning only
@@ -181,6 +283,40 @@ func (osScanner) Scan(ctx context.Context, procFilter string) ([]SocketRecord, e
 
 	default:
 		return nil, errors.New("socket watchdog unsupported on " + runtime.GOOS)
+	}
+}
+
+type osExeResolver struct{}
+
+func (osExeResolver) ResolvePath(ctx context.Context, pid int) (string, error) {
+	if pid <= 0 {
+		return "", errors.New("invalid pid")
+	}
+	resCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	switch runtime.GOOS {
+	case "windows":
+		cmd := fmt.Sprintf("(Get-Process -Id %d -ErrorAction SilentlyContinue).Path", pid)
+		out, err := exec.CommandContext(resCtx, "powershell", "-NoProfile", "-NonInteractive", "-Command", cmd).Output()
+		if err != nil {
+			return "", err
+		}
+		p := strings.TrimSpace(string(out))
+		if p == "" {
+			return "", errors.New("process path unavailable")
+		}
+		return p, nil
+
+	case "linux":
+		target, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSuffix(strings.TrimSpace(target), " (deleted)"), nil
+
+	default:
+		return "", errors.New("exe path resolution unsupported on " + runtime.GOOS)
 	}
 }
 

@@ -76,7 +76,7 @@ func Parse(args []string) (*Config, error) {
 	fs.DurationVar(&cfg.AuditDuration, "audit-duration", 0, "Optional scheduled audit duration (e.g. 1h) after which a receipt is persisted and submitted automatically")
 	fs.StringVar(&cfg.ReceiptDir, "receipt-dir", ".", "Directory where audit_receipt_<id>.json files are saved")
 	fs.Float64Var(&cfg.PoolAdvertisedFeePct, "pool-fee-pct", 1.0, "Advertised upstream pool fee percentage recorded in audit receipts")
-	fs.Float64Var(&cfg.MinerAdvertisedDevFee, "miner-devfee-pct", 2.0, "Advertised miner software devfee percentage recorded in audit receipts")
+	fs.Float64Var(&cfg.MinerAdvertisedDevFee, "miner-devfee-pct", 1.0, "Advertised miner software devfee percentage recorded in audit receipts (BzMiner Pearl default: 1%)")
 	fs.BoolVar(&cfg.BlockUnauthorizedWallet, "block-unauthorized-wallet", false, "Reject mining.authorize attempts whose wallet does not match --wallet (default: observe and flag)")
 	fs.DurationVar(&cfg.WatchdogInterval, "watchdog-interval", 5*time.Second, "Polling interval for the OS socket bypass watchdog")
 	fs.DurationVar(&cfg.BzMinerInterval, "bzminer-interval", 10*time.Second, "Polling interval for the BzMiner local API")

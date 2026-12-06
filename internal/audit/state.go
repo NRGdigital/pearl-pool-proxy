@@ -42,6 +42,7 @@ type BypassDestination struct {
 type BzMinerSample struct {
 	Timestamp        time.Time
 	Endpoint         string
+	SoftwareName     string
 	Version          string
 	HashrateHS       float64
 	ValidSolutions   int64
@@ -62,18 +63,19 @@ type PoolAPISample struct {
 
 // LiveSnapshot is returned by /audit/live and the MCP get_live_audit tool.
 type LiveSnapshot struct {
-	Status                string                 `json:"status"`
-	ProxyVersion          string                 `json:"proxy_version"`
-	StartedAt             int64                  `json:"started_at"`
-	CapturedAt            int64                  `json:"captured_at"`
-	UptimeSec             int64                  `json:"uptime_sec"`
-	ActiveSessions        int                    `json:"active_sessions"`
-	Pool                  PoolInfo               `json:"pool"`
-	Miner                 MinerInfo              `json:"miner"`
-	Stratum               StratumStats           `json:"stratum"`
+	Status                 string                 `json:"status"`
+	ProxyVersion           string                 `json:"proxy_version"`
+	StartedAt              int64                  `json:"started_at"`
+	CapturedAt             int64                  `json:"captured_at"`
+	UptimeSec              int64                  `json:"uptime_sec"`
+	ActiveMiningSec        int64                  `json:"active_mining_sec"`
+	ActiveSessions         int                    `json:"active_sessions"`
+	Pool                   PoolInfo               `json:"pool"`
+	Miner                  MinerInfo              `json:"miner"`
+	Stratum                StratumStats           `json:"stratum"`
 	HashrateReconciliation HashrateReconciliation `json:"hashrate_reconciliation"`
-	DevFeeWatchdog        WatchdogStats          `json:"devfee_watchdog"`
-	MinerLatestAPI        *MinerLatestAPI        `json:"miner_latest_api,omitempty"`
+	DevFeeWatchdog         WatchdogStats          `json:"devfee_watchdog"`
+	MinerLatestAPI         *MinerLatestAPI        `json:"miner_latest_api,omitempty"`
 }
 
 // MinerLatestAPI holds diagnostic telemetry from the latest BzMiner API poll.
@@ -169,7 +171,9 @@ type State struct {
 	mu  sync.RWMutex
 	cfg *config.Config
 
-	startedAt time.Time
+	startedAt         time.Time
+	activeWindowStart time.Time
+	activeMiningDur   time.Duration
 
 	activeSessions     int
 	sessionsTotal      int64
@@ -177,10 +181,11 @@ type State struct {
 	notifyJobsTotal    int64
 	cleanJobsTotal     int64
 
-	workerName      string
-	userAgent       string
-	softwareName    string
-	softwareVersion string
+	workerName           string
+	userAgent            string
+	softwareName         string
+	softwareVersion      string
+	detectedBinarySHA256 string
 
 	sharesSubmittedProxy   int64
 	sharesForwarded        int64
@@ -247,10 +252,18 @@ func (s *State) StartedAt() time.Time {
 
 // OnSessionStart records a new miner TCP connection.
 func (s *State) OnSessionStart() uint64 {
+	return s.OnSessionStartAt(time.Now().UTC())
+}
+
+// OnSessionStartAt records a new miner TCP connection at an explicit timestamp.
+func (s *State) OnSessionStartAt(now time.Time) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sessionsTotal > 0 && s.activeSessions == 0 {
 		s.upstreamReconnects++
+	}
+	if s.activeSessions == 0 {
+		s.activeWindowStart = now.UTC()
 	}
 	s.activeSessions++
 	s.sessionsTotal++
@@ -259,11 +272,52 @@ func (s *State) OnSessionStart() uint64 {
 
 // OnSessionEnd records a closed miner TCP connection.
 func (s *State) OnSessionEnd() {
+	s.OnSessionEndAt(time.Now().UTC())
+}
+
+// OnSessionEndAt records a closed miner TCP connection at an explicit timestamp.
+func (s *State) OnSessionEndAt(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.activeSessions > 0 {
 		s.activeSessions--
+		if s.activeSessions == 0 && !s.activeWindowStart.IsZero() {
+			if delta := now.UTC().Sub(s.activeWindowStart); delta > 0 {
+				s.activeMiningDur += delta
+			}
+			s.activeWindowStart = time.Time{}
+		}
 	}
+}
+
+// SetDetectedBinaryAttestation records an auto-resolved miner executable SHA-256 (when --miner-bin was omitted)
+// and optionally fills software name/version hints if not yet observed from Stratum or the miner API.
+func (s *State) SetDetectedBinaryAttestation(sha256Hex, hintName, hintVersion string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cfg.MinerBinarySHA256 == "" && s.detectedBinarySHA256 == "" && strings.TrimSpace(sha256Hex) != "" {
+		s.detectedBinarySHA256 = strings.ToLower(strings.TrimSpace(sha256Hex))
+	}
+	if s.softwareName == "" && strings.TrimSpace(hintName) != "" {
+		s.softwareName = strings.TrimSpace(hintName)
+	}
+	if (s.softwareVersion == "" || s.softwareVersion == "unknown") && strings.TrimSpace(hintVersion) != "" {
+		s.softwareVersion = strings.TrimPrefix(strings.TrimSpace(hintVersion), "v")
+	}
+	if s.userAgent == "" && s.softwareName != "" {
+		if s.softwareVersion != "" && s.softwareVersion != "unknown" {
+			s.userAgent = s.softwareName + "/" + s.softwareVersion
+		} else {
+			s.userAgent = s.softwareName
+		}
+	}
+}
+
+// HasBinarySHA256 reports whether a miner binary SHA-256 has already been attested (explicitly or auto-detected).
+func (s *State) HasBinarySHA256() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg.MinerBinarySHA256 != "" || s.detectedBinarySHA256 != ""
 }
 
 // RecordUpstreamReconnect records an upstream pool reconnect event.
@@ -406,11 +460,22 @@ func (s *State) RecordBzMinerSample(sample BzMinerSample) {
 	if len(sample.GPUModels) > 0 {
 		s.gpuModels = append([]string(nil), sample.GPUModels...)
 	}
-	if sample.Version != "" && s.softwareName == "" {
-		s.softwareName = "BzMiner"
-		s.softwareVersion = strings.TrimPrefix(strings.TrimSpace(sample.Version), "v")
-		if s.userAgent == "" {
-			s.userAgent = "BzMiner/" + s.softwareVersion
+	swName := strings.TrimSpace(sample.SoftwareName)
+	if swName == "" {
+		swName = "BzMiner"
+	}
+	ver := strings.TrimPrefix(strings.TrimSpace(sample.Version), "v")
+	if s.softwareName == "" || s.softwareName == "unknown" {
+		s.softwareName = swName
+	}
+	if ver != "" && (s.softwareVersion == "" || s.softwareVersion == "unknown") {
+		s.softwareVersion = ver
+	}
+	if s.userAgent == "" || s.userAgent == "unknown" || (s.userAgent == s.softwareName && s.softwareVersion != "" && s.softwareVersion != "unknown") {
+		if s.softwareVersion != "" && s.softwareVersion != "unknown" {
+			s.userAgent = s.softwareName + "/" + s.softwareVersion
+		} else if s.softwareName != "" {
+			s.userAgent = s.softwareName
 		}
 	}
 	s.minerLastError = ""
@@ -518,8 +583,8 @@ func (s *State) ActiveSessions() int {
 func (s *State) WatchdogSnapshot(now time.Time) WatchdogStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	elapsed := now.Sub(s.startedAt).Seconds()
-	return s.buildWatchdogLocked(elapsed)
+	denom := s.effectiveMiningSecondsLocked(now.UTC())
+	return s.buildWatchdogLocked(denom)
 }
 
 // LiveSnapshot returns a consistent point-in-time view of all audit telemetry.
@@ -528,12 +593,10 @@ func (s *State) LiveSnapshot(now time.Time) LiveSnapshot {
 	defer s.mu.RUnlock()
 
 	nowUTC := now.UTC()
-	elapsed := nowUTC.Sub(s.startedAt).Seconds()
-	if elapsed < 1 {
-		elapsed = 1
-	}
+	activeSec := s.activeMiningSecondsLocked(nowUTC)
+	denom := s.effectiveMiningSecondsLocked(nowUTC)
 
-	pool, miner, stratumStats, recon, wd := s.buildCoreLocked(elapsed)
+	pool, miner, stratumStats, recon, wd := s.buildCoreLocked(denom)
 
 	var latestAPI *MinerLatestAPI
 	if s.minerLatest != nil {
@@ -548,12 +611,18 @@ func (s *State) LiveSnapshot(now time.Time) LiveSnapshot {
 		}
 	}
 
+	uptimeSec := int64(nowUTC.Sub(s.startedAt).Seconds())
+	if uptimeSec < 0 {
+		uptimeSec = 0
+	}
+
 	return LiveSnapshot{
 		Status:                 "running",
 		ProxyVersion:           config.Version,
 		StartedAt:              s.startedAt.Unix(),
 		CapturedAt:             nowUTC.Unix(),
-		UptimeSec:              int64(nowUTC.Sub(s.startedAt).Seconds()),
+		UptimeSec:              uptimeSec,
+		ActiveMiningSec:        int64(math.Round(activeSec)),
 		ActiveSessions:         s.activeSessions,
 		Pool:                   pool,
 		Miner:                  miner,
@@ -562,6 +631,35 @@ func (s *State) LiveSnapshot(now time.Time) LiveSnapshot {
 		DevFeeWatchdog:         wd,
 		MinerLatestAPI:         latestAPI,
 	}
+}
+
+func (s *State) activeMiningSecondsLocked(nowUTC time.Time) float64 {
+	dur := s.activeMiningDur
+	if s.activeSessions > 0 && !s.activeWindowStart.IsZero() {
+		if delta := nowUTC.Sub(s.activeWindowStart); delta > 0 {
+			dur += delta
+		}
+	}
+	if dur < 0 {
+		return 0
+	}
+	return dur.Seconds()
+}
+
+// effectiveMiningSecondsLocked returns active_mining_sec when at least one Stratum session has run,
+// falling back to proxy wall-clock uptime only when no session has connected yet.
+func (s *State) effectiveMiningSecondsLocked(nowUTC time.Time) float64 {
+	if active := s.activeMiningSecondsLocked(nowUTC); active > 0 {
+		if active < 1 {
+			return 1
+		}
+		return active
+	}
+	elapsed := nowUTC.Sub(s.startedAt).Seconds()
+	if elapsed < 1 {
+		return 1
+	}
+	return elapsed
 }
 
 func (s *State) buildCoreLocked(elapsedSec float64) (PoolInfo, MinerInfo, StratumStats, HashrateReconciliation, WatchdogStats) {
@@ -576,6 +674,9 @@ func (s *State) buildCoreLocked(elapsedSec float64) (PoolInfo, MinerInfo, Stratu
 	var binSHA *string
 	if s.cfg.MinerBinarySHA256 != "" {
 		v := s.cfg.MinerBinarySHA256
+		binSHA = &v
+	} else if s.detectedBinarySHA256 != "" {
+		v := s.detectedBinarySHA256
 		binSHA = &v
 	}
 

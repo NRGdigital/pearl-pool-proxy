@@ -392,3 +392,32 @@ func TestClassicArrayStratumDialect(t *testing.T) {
 		t.Fatalf("expected accepted_diff_sum=256.0, got %f", snap.Stratum.AcceptedDiffSum)
 	}
 }
+
+func TestPearlNotifyImplicitTipChangeAndCleanAliases(t *testing.T) {
+	// 1. Array-wrapped Pearl notify with "clean": true alias
+	n1, ok := ExtractNotify(json.RawMessage(`[{"job_id":"prl-a","height":153498,"header":"00000020aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00000000","clean":true}]`))
+	if !ok || !n1.CleanJobs || n1.Height != 153498 || len(n1.PrevBlockHash) != 64 {
+		t.Fatalf("unexpected notify n1: %+v ok=%v", n1, ok)
+	}
+
+	// 2. Tip change (height increments + header prevBlockHash changes) MUST trigger clean invalidation even if clean_jobs=false
+	cfg, _ := config.Parse([]string{"--no-watchdog", "--no-bzminer"})
+	state := audit.NewState(cfg)
+	sess := &session{
+		proxy:       NewProxy(cfg, state, nil),
+		currentDiff: 1.0,
+		currentWork: DifficultyToWork(1.0),
+		jobs:        make(map[string]*jobEntry),
+		pending:     make(map[string]pendingSubmit),
+	}
+	if clean := sess.registerJob(n1); !clean {
+		t.Fatalf("expected first job clean=true")
+	}
+	n2, _ := ExtractNotify(json.RawMessage(`{"job_id":"prl-b","height":153499,"header":"00000020bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb00000000","clean_jobs":false}`))
+	if clean := sess.registerJob(n2); !clean {
+		t.Fatalf("expected height/prevHash change to force clean=true")
+	}
+	if _, stillActive := sess.jobs["prl-a"]; stillActive {
+		t.Fatalf("expected old tip job prl-a to be invalidated locally")
+	}
+}

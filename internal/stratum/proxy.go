@@ -20,7 +20,9 @@ import (
 )
 
 const (
-	maxRetainedJobs     = 16
+	// Matches GPUpool Pearl retention limits (max 4 live jobs, 120s TTL) while preserving same-tip shares.
+	maxRetainedJobs     = 4
+	jobRetentionTTL     = 120 * time.Second
 	maxSeenSharesPerJob = 4096
 	tcpKeepAlivePeriod  = 30 * time.Second
 	dialTimeout         = 15 * time.Second
@@ -101,6 +103,7 @@ type jobEntry struct {
 	id         string
 	difficulty float64
 	work       *big.Int
+	createdAt  time.Time
 	seen       map[[32]byte]struct{}
 }
 
@@ -120,12 +123,14 @@ type session struct {
 	minerWriteMu    sync.Mutex
 	upstreamWriteMu sync.Mutex
 
-	stateMu     sync.Mutex
-	currentDiff float64
-	currentWork *big.Int
-	jobOrder    []string
-	jobs        map[string]*jobEntry
-	pending     map[string]pendingSubmit
+	stateMu      sync.Mutex
+	currentDiff  float64
+	currentWork  *big.Int
+	lastHeight   int64
+	lastPrevHash string
+	jobOrder     []string
+	jobs         map[string]*jobEntry
+	pending      map[string]pendingSubmit
 }
 
 func (p *Proxy) handleSession(ctx context.Context, minerConn net.Conn) {
@@ -256,13 +261,16 @@ func (s *session) minerToUpstream() {
 		}
 
 		switch msg.Method {
-		case "mining.subscribe":
+		case "mining.subscribe", "mining.configure":
 			if ua := ExtractSubscribeUserAgent(msg.Params); ua != "" {
 				s.proxy.state.RecordUserAgent(ua)
-				s.proxy.logger.Printf("[stratum] session #%d subscribe UA=%q", s.id, ua)
+				s.proxy.logger.Printf("[stratum] session #%d %s UA=%q", s.id, msg.Method, ua)
 			}
 
 		case "mining.authorize":
+			if ua := ExtractSubscribeUserAgent(msg.Params); ua != "" && !looksLikeWalletLogin(ua) {
+				s.proxy.state.RecordUserAgent(ua)
+			}
 			if wallet, worker, ok := ExtractAuthorize(msg.Params); ok {
 				if worker != "" {
 					s.proxy.state.RecordWorker(worker)
@@ -382,16 +390,17 @@ func (s *session) handleUpstreamNotification(msg *Message) {
 
 	case "mining.notify":
 		if info, ok := ExtractNotify(msg.Params); ok {
-			s.proxy.state.RecordNotify(info.CleanJobs)
-			s.registerJob(info)
+			isClean := s.registerJob(info)
+			s.proxy.state.RecordNotify(isClean)
 		}
 	}
 }
 
-func (s *session) registerJob(info NotifyInfo) {
+func (s *session) registerJob(info NotifyInfo) bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 
+	now := time.Now()
 	diff := s.currentDiff
 	work := new(big.Int).Set(s.currentWork)
 
@@ -409,7 +418,38 @@ func (s *session) registerJob(info NotifyInfo) {
 		s.currentWork = new(big.Int).Set(work)
 	}
 
-	if info.CleanJobs {
+	// Detect implicit clean-job transitions when block height or header prevBlockHash changes,
+	// even if a pool omits clean_jobs=true on a new chain tip.
+	tipChanged := false
+	if info.Height > 0 {
+		if s.lastHeight > 0 && info.Height != s.lastHeight {
+			tipChanged = true
+		}
+		s.lastHeight = info.Height
+	}
+	if info.PrevBlockHash != "" {
+		if s.lastPrevHash != "" && info.PrevBlockHash != s.lastPrevHash {
+			tipChanged = true
+		}
+		s.lastPrevHash = info.PrevBlockHash
+	}
+
+	isClean := info.CleanJobs || tipChanged
+
+	// Evict expired jobs (>120s) before inserting new job.
+	if !isClean && len(s.jobOrder) > 0 {
+		kept := s.jobOrder[:0]
+		for _, id := range s.jobOrder {
+			if j, exists := s.jobs[id]; exists && now.Sub(j.createdAt) <= jobRetentionTTL {
+				kept = append(kept, id)
+			} else {
+				delete(s.jobs, id)
+			}
+		}
+		s.jobOrder = kept
+	}
+
+	if isClean {
 		s.jobs = make(map[string]*jobEntry)
 		s.jobOrder = s.jobOrder[:0]
 	}
@@ -417,13 +457,15 @@ func (s *session) registerJob(info NotifyInfo) {
 	if existing, ok := s.jobs[info.JobID]; ok {
 		existing.difficulty = diff
 		existing.work = work
-		return
+		existing.createdAt = now
+		return isClean
 	}
 
 	s.jobs[info.JobID] = &jobEntry{
 		id:         info.JobID,
 		difficulty: diff,
 		work:       work,
+		createdAt:  now,
 		seen:       make(map[[32]byte]struct{}),
 	}
 	s.jobOrder = append(s.jobOrder, info.JobID)
@@ -432,6 +474,7 @@ func (s *session) registerJob(info NotifyInfo) {
 		s.jobOrder = s.jobOrder[1:]
 		delete(s.jobs, evict)
 	}
+	return isClean
 }
 
 type submitAction int
@@ -447,7 +490,8 @@ func (s *session) checkAndTrackSubmit(reqID json.RawMessage, sub SubmitInfo) (su
 	defer s.stateMu.Unlock()
 
 	job, exists := s.jobs[sub.JobID]
-	if !exists {
+	if !exists || time.Since(job.createdAt) > jobRetentionTTL {
+		delete(s.jobs, sub.JobID)
 		return submitDropStale, 0, nil
 	}
 	if _, dup := job.seen[sub.ShareHash]; dup {
