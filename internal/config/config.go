@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	Version                  = "1.2.0"
+	Version                  = "1.2.1"
 	DefaultListen            = "0.0.0.0:3333"
 	DefaultUpstream          = "stratum+tcp://prl.gpupool.org:3336"
 	DefaultWallet            = "prl1ppdrg3kh7226w5ttlrnj3jhxhwxl4arewhvgsjxu5d63vahudkneq4phzun"
@@ -262,9 +262,10 @@ func FileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// PoolSlug normalizes a pool host or display name into PEARL.observer's /mining?pool=<slug> convention.
+// PoolSlug normalizes a pool host or display name into PEARL.observer's /pool/<id> & /mining?pool=<slug> convention.
 func PoolSlug(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "prlpool.")
 	s = strings.TrimPrefix(s, "prl.")
 	for _, suffix := range []string{".org", ".com", ".net", ".io", ".network"} {
 		s = strings.TrimSuffix(s, suffix)

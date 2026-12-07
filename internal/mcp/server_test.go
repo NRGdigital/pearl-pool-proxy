@@ -156,14 +156,14 @@ func TestMCPEndpointsAndTools(t *testing.T) {
 		t.Fatalf("expected force_preview receipt in get_audit_report, got: %s", reportPreview.Body.String())
 	}
 
-	// 10. UI App HTML sanity (zero external CDN, calm verdict badge, Proxy Value Saved, devfee table)
-	if !strings.Contains(LiveAuditAppHTML, "Proxy Value Saved") || !strings.Contains(LiveAuditAppHTML, "WITHIN LUCK RANGE") || !strings.Contains(LiveAuditAppHTML, "destTableBody") || strings.Contains(LiveAuditAppHTML, "https://cdn") {
+	// 10. UI App HTML sanity (zero external CDN, calm verdict badge, Proxy Value Saved, devfee table, overhead note)
+	if !strings.Contains(LiveAuditAppHTML, "Proxy Value Saved") || !strings.Contains(LiveAuditAppHTML, "WITHIN LUCK RANGE") || !strings.Contains(LiveAuditAppHTML, "destTableBody") || !strings.Contains(LiveAuditAppHTML, "overheadNote") || !strings.Contains(LiveAuditAppHTML, "devfeeNote") || !strings.Contains(LiveAuditAppHTML, "links.pool_url") || strings.Contains(LiveAuditAppHTML, "https://cdn") {
 		t.Fatalf("LiveAuditAppHTML missing upgraded sections or uses external CDN")
 	}
 
 	// 11. tools/call: check_devfee_bypass
 	bypassCall := postMCP(t, h, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"check_devfee_bypass","arguments":{"scan_now":true}}}`)
-	if bypassCall.Code != http.StatusOK || !strings.Contains(bypassCall.Body.String(), `"bypass_detected"`) || !strings.Contains(bypassCall.Body.String(), `198.51.100.77:4444`) || !strings.Contains(bypassCall.Body.String(), `"unverified_external"`) {
+	if bypassCall.Code != http.StatusOK || !strings.Contains(bypassCall.Body.String(), `"bypass_detected"`) || !strings.Contains(bypassCall.Body.String(), `198.51.100.77:4444`) || !strings.Contains(bypassCall.Body.String(), `"unverified_external"`) || !strings.Contains(bypassCall.Body.String(), `"socket_time_not_hashrate"`) || !strings.Contains(bypassCall.Body.String(), `"preliminary_hourly_slice"`) {
 		t.Fatalf("check_devfee_bypass failed: %s", bypassCall.Body.String())
 	}
 

@@ -125,6 +125,9 @@ func TestActiveMiningSecDenominatorExcludesIdleTime(t *testing.T) {
 	if len(snap.Timeseries) == 0 {
 		t.Fatalf("expected rolling 1-minute timeseries populated")
 	}
+	if snap.Links.PoolURL != "https://pearl.observer/pool/gpupool" {
+		t.Fatalf("unexpected pool_url: %q", snap.Links.PoolURL)
+	}
 	if snap.Links.PoolMiningURL != "https://pearl.observer/mining?pool=gpupool" {
 		t.Fatalf("unexpected pool_mining_url: %q", snap.Links.PoolMiningURL)
 	}

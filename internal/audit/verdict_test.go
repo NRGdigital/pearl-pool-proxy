@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -81,6 +82,30 @@ func TestDevFeeDestinationClassificationAndReceiptIntegrity(t *testing.T) {
 	snap := state.LiveSnapshot(t0.Add(100 * time.Second))
 	if len(snap.DevFeeDestinations) != 2 {
 		t.Fatalf("expected 2 devfee_destinations, got %+v", snap.DevFeeDestinations)
+	}
+	if snap.DevFeeWatchdog.MeasurementBasis != "socket_time_not_hashrate" || snap.DevFeeWatchdog.DevFeeStatus != "preliminary_hourly_slice" {
+		t.Fatalf("expected preliminary_hourly_slice socket_time_not_hashrate for <60m session, got basis=%q status=%q", snap.DevFeeWatchdog.MeasurementBasis, snap.DevFeeWatchdog.DevFeeStatus)
+	}
+	if !strings.Contains(snap.DevFeeWatchdog.DevFeeNote, "upfront ~36s hourly") {
+		t.Fatalf("expected hourly slice explanation in DevFeeNote, got %q", snap.DevFeeWatchdog.DevFeeNote)
+	}
+	if !strings.Contains(snap.HashrateReconciliation.ProxyOverheadNote, "<1 ms") || snap.HashrateReconciliation.ProxyWindowLabel == "" {
+		t.Fatalf("expected window labels and <1 ms proxy_overhead_note, got %+v", snap.HashrateReconciliation)
+	}
+
+	// Verify amortized statuses at >= 3600s active mining.
+	stateHourly, _ := NewState(cfg), 0
+	tH := stateHourly.StartedAt()
+	stateHourly.OnSessionStartAt(tH)
+	stateHourly.RecordWatchdogPoll(tH.Add(10*time.Second), 36*time.Second, []string{"172.255.125.146:1200"}, nil)
+	snapNormal := stateHourly.LiveSnapshot(tH.Add(3600 * time.Second))
+	if snapNormal.DevFeeWatchdog.DevFeeStatus != "normal_amortized" {
+		t.Fatalf("expected normal_amortized for 36s/3600s (1%%), got %q", snapNormal.DevFeeWatchdog.DevFeeStatus)
+	}
+	stateHourly.RecordWatchdogPoll(tH.Add(2000*time.Second), 144*time.Second, []string{"198.51.100.77:4444"}, nil)
+	snapElevated := stateHourly.LiveSnapshot(tH.Add(3600 * time.Second))
+	if snapElevated.DevFeeWatchdog.DevFeeStatus != "elevated_investigate" {
+		t.Fatalf("expected elevated_investigate for 180s/3600s (5%%), got %q", snapElevated.DevFeeWatchdog.DevFeeStatus)
 	}
 	byAddr := map[string]DevFeeDestination{}
 	for _, d := range snap.DevFeeDestinations {

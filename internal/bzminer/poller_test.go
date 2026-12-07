@@ -158,13 +158,13 @@ func TestPollerSnapshotPrimaryAndStatusFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("FetchPoolOnce: %v", err)
 		}
-		if sample.HashrateHS != 30000000000000.0 {
-			t.Fatalf("expected worker rig01 hashrate 30T, got %v", sample.HashrateHS)
+		if sample.HashrateHS != 30000000000000.0 || sample.WindowLabel != "5m rolling" {
+			t.Fatalf("expected worker rig01 hashrate 30T (5m rolling), got hs=%v win=%q", sample.HashrateHS, sample.WindowLabel)
 		}
 		state.RecordPoolAPISample(sample)
 		snap := state.LiveSnapshot(time.Now().UTC())
-		if snap.HashrateReconciliation.PoolReportedHS == nil || *snap.HashrateReconciliation.PoolReportedHS != 30000000000000.0 {
-			t.Fatalf("expected pool_reported_hs=30T in snapshot, got %+v", snap.HashrateReconciliation)
+		if snap.HashrateReconciliation.PoolReportedHS == nil || *snap.HashrateReconciliation.PoolReportedHS != 30000000000000.0 || snap.HashrateReconciliation.PoolWindowLabel != "5m rolling" {
+			t.Fatalf("expected pool_reported_hs=30T and pool_window_label=5m rolling in snapshot, got %+v", snap.HashrateReconciliation)
 		}
 	})
 }

@@ -442,6 +442,9 @@ func (s *Server) handleToolCall(ctx context.Context, w http.ResponseWriter, req 
 		}
 		payload := map[string]any{
 			"verdict":               verdict,
+			"measurement_basis":     stats.MeasurementBasis,
+			"devfee_status":         stats.DevFeeStatus,
+			"devfee_note":           stats.DevFeeNote,
 			"process_filter":        s.cfg.MinerProc,
 			"proxy_port":            s.cfg.ListenPort,
 			"active_bypass_sockets": active,

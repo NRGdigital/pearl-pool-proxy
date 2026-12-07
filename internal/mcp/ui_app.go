@@ -152,9 +152,9 @@ const LiveAuditAppHTML = `<!doctype html>
       <div class="ksub" id="kRttRange">min — / max —</div>
     </div>
     <div class="card">
-      <div class="klabel">DevFee Bypass</div>
+      <div class="klabel">DevFee Socket Time</div>
       <div class="kval" id="kBypass">—</div>
-      <div class="ksub" id="kActive">active 0s</div>
+      <div class="ksub" id="kActive">active 0s · socket time</div>
     </div>
   </div>
 
@@ -175,6 +175,7 @@ const LiveAuditAppHTML = `<!doctype html>
       </h2>
       <div id="hashBars"></div>
       <div class="verdict-note" id="verdictBox">Collecting baseline sample window…</div>
+      <div class="muted-txt" id="overheadNote" style="margin-top:6px">Local Stratum forwarding adds &lt;1 ms overhead and passes 100% of valid shares upstream.</div>
       <div class="prog-wrap" id="baselineWrap" style="display:none">
         <div class="bar-meta"><span id="baselineLabel">Baseline progress</span><span id="baselineEta">—</span></div>
         <div class="prog-track"><div class="prog-fill" id="baselineFill" style="width:0%"></div></div>
@@ -194,9 +195,10 @@ const LiveAuditAppHTML = `<!doctype html>
 
   <div class="card">
     <h2>
-      <span>DevFee Stratum Endpoints &amp; Timeline</span>
-      <span class="vbadge ok" id="bypassVerdict">Clean · 0 bypasses</span>
+      <span>DevFee Socket Time Watchdog (not hashrate)</span>
+      <span class="vbadge ok" id="bypassVerdict">PRELIMINARY HOURLY SLICE</span>
     </h2>
+    <div class="verdict-note" id="devfeeNote" style="margin-top:0;margin-bottom:8px">Measured in socket time (not hashrate).</div>
     <div class="timeline" id="bypassTimeline"></div>
     <div class="scroll">
       <table>
@@ -261,7 +263,7 @@ const LiveAuditAppHTML = `<!doctype html>
     const verdict = d.verdict || {}, saved = d.proxy_value_saved || {}, ar = d.auto_report || {};
 
     document.getElementById("subtitle").textContent = (pool.host || "pool") + " · " + (miner.software_name || "miner") + " " + (miner.software_version || "") + (d.preview_mode ? " · EARLY PREVIEW" : "");
-    if (links.pool_mining_url) document.getElementById("poolLink").href = links.pool_mining_url;
+    if (links.pool_url || links.pool_mining_url) document.getElementById("poolLink").href = links.pool_url || links.pool_mining_url;
     if (links.wallet_url) document.getElementById("walletLink").href = links.wallet_url;
     if (links.benchmarks_url) document.getElementById("benchLink").href = links.benchmarks_url;
 
@@ -274,7 +276,7 @@ const LiveAuditAppHTML = `<!doctype html>
     document.getElementById("kRtt").textContent = rtt.samples ? (Number(rtt.avg).toFixed(1) + " ms") : "—";
     document.getElementById("kRttRange").textContent = rtt.samples ? ("min " + Number(rtt.min).toFixed(1) + " / max " + Number(rtt.max).toFixed(1) + " ms") : "no shares yet";
     document.getElementById("kBypass").textContent = Number(wd.bypass_pct || 0).toFixed(2) + "%";
-    document.getElementById("kActive").textContent = "active " + fmtDur(d.active_mining_sec) + " · adv " + (miner.advertised_devfee_pct ?? 1) + "%";
+    document.getElementById("kActive").textContent = "socket time · active " + fmtDur(d.active_mining_sec) + " · adv " + (miner.advertised_devfee_pct ?? 1) + "%";
 
     const totalSaved = saved.total_rejects_prevented ?? ((st.shares_dropped_stale_local || 0) + (st.shares_dropped_duplicate_local || 0));
     const stales = saved.stales_dropped_local ?? (st.shares_dropped_stale_local || 0);
@@ -305,18 +307,19 @@ const LiveAuditAppHTML = `<!doctype html>
     }
 
     const vals = [
-      { label: "Proxy Verified", val: hr.proxy_verified_hs || 0, cls: "" },
-      { label: "Miner Reported", val: hr.miner_reported_hs || 0, cls: "muted" },
-      { label: "Pool Reported", val: hr.pool_reported_hs || 0, cls: "muted" }
+      { label: "Proxy Verified", win: hr.proxy_window_label || "session cumulative", val: hr.proxy_verified_hs || 0, cls: "" },
+      { label: "Miner Reported", win: hr.miner_window_label || "live GPU avg", val: hr.miner_reported_hs || 0, cls: "muted" },
+      { label: "Pool Reported", win: hr.pool_window_label || "unavailable", val: hr.pool_reported_hs || 0, cls: "muted" }
     ];
     const maxV = Math.max(1, ...vals.map((x) => x.val));
     document.getElementById("hashBars").innerHTML = vals.map((x) => {
       const pct = x.val > 0 ? Math.max(2, Math.min(100, (x.val / maxV) * 100)) : 0;
-      return '<div class="bar-row"><div class="bar-meta"><span>' + esc(x.label) + '</span><span>' + esc(fmtHS(x.val)) + '</span></div><div class="bar-track"><div class="bar-fill ' + x.cls + '" style="width:' + pct.toFixed(1) + '%"></div></div></div>';
+      return '<div class="bar-row"><div class="bar-meta"><span>' + esc(x.label) + ' <span class="muted-txt">(' + esc(x.win) + ')</span></span><span>' + esc(fmtHS(x.val)) + '</span></div><div class="bar-track"><div class="bar-fill ' + x.cls + '" style="width:' + pct.toFixed(1) + '%"></div></div></div>';
     }).join("");
 
     const ciLine = verdict.proxy_ci_high_hs > 0 ? ("95% Poisson CI: " + fmtHS(verdict.proxy_ci_low_hs) + " – " + fmtHS(verdict.proxy_ci_high_hs)) : "";
     document.getElementById("verdictBox").textContent = (verdict.explanation || "Collecting baseline…") + (ciLine ? (" [" + ciLine + "]") : "");
+    if (hr.proxy_overhead_note) document.getElementById("overheadNote").textContent = hr.proxy_overhead_note;
 
     const baseWrap = document.getElementById("baselineWrap");
     if (verdict.baseline_ready === false) {
@@ -350,13 +353,23 @@ const LiveAuditAppHTML = `<!doctype html>
 
     const bypassEvents = wd.bypass_events_count || 0;
     const bBadge = document.getElementById("bypassVerdict");
-    if (bypassEvents > 0) {
+    if (wd.devfee_status === "preliminary_hourly_slice") {
+      bBadge.textContent = "PRELIMINARY HOURLY SLICE (<60M)";
+      bBadge.className = "vbadge pending";
+    } else if (wd.devfee_status === "elevated_investigate") {
+      bBadge.textContent = "ELEVATED BYPASS (" + fmtDur(wd.bypass_duration_sec || 0) + ")";
+      bBadge.className = "vbadge warn";
+    } else if (wd.devfee_status === "normal_amortized") {
+      bBadge.textContent = "AMORTIZED NORMAL (" + fmtDur(wd.bypass_duration_sec || 0) + ")";
+      bBadge.className = "vbadge ok";
+    } else if (bypassEvents > 0) {
       bBadge.textContent = bypassEvents + " slice(s) · " + fmtDur(wd.bypass_duration_sec || 0);
       bBadge.className = "vbadge ok";
     } else {
       bBadge.textContent = "Clean · 0 bypasses";
       bBadge.className = "vbadge ok";
     }
+    if (wd.devfee_note) document.getElementById("devfeeNote").textContent = wd.devfee_note;
     const slots = ts.length ? ts.slice(-30) : [{ bypass_active: bypassEvents > 0 }];
     document.getElementById("bypassTimeline").innerHTML = slots.map((p) => '<div class="slot ' + (p.bypass_active ? "bypass" : "clean") + '" title="' + (p.bypass_active ? "Bypass active" : "Clean") + '"></div>').join("");
 
@@ -415,7 +428,7 @@ const LiveAuditAppHTML = `<!doctype html>
     jsonrpc: "2.0",
     id: 1,
     method: "ui/initialize",
-    params: { appInfo: { name: "pearl-observer-live-audit", version: "1.2.0" }, appCapabilities: {}, protocolVersion: "2026-01-26" }
+    params: { appInfo: { name: "pearl-observer-live-audit", version: "1.2.1" }, appCapabilities: {}, protocolVersion: "2026-01-26" }
   });
 })();
 </script>

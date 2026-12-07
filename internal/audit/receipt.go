@@ -50,7 +50,7 @@ func (s *State) BuildReceipt(now time.Time) (*Receipt, error) {
 	if durationSec < 0 {
 		durationSec = 0
 	}
-	pool, miner, stratumStats, recon, wd, devfeeDests := s.buildCoreWithDevFeeLocked(denom)
+	pool, miner, stratumStats, recon, wd, devfeeDests := s.buildCoreWithDevFeeLocked(activeSec, denom)
 	// Strip transient operational LastError from canonical signed receipt.
 	wd.LastError = ""
 	startedUnix := s.startedAt.Unix()

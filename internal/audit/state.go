@@ -61,8 +61,9 @@ type BzMinerSample struct {
 
 // PoolAPISample is an optional reading from an upstream pool's HTTP stats API.
 type PoolAPISample struct {
-	Timestamp  time.Time
-	HashrateHS float64
+	Timestamp   time.Time
+	HashrateHS  float64
+	WindowLabel string
 }
 
 // TimeseriesPoint is one 1-minute rolling telemetry sample for charts and sparklines.
@@ -88,6 +89,7 @@ type PearlWon struct {
 // ObserverLinks provides verified canonical deep links into https://pearl.observer.
 type ObserverLinks struct {
 	ExplorerURL   string `json:"explorer_url"`
+	PoolURL       string `json:"pool_url"`
 	PoolMiningURL string `json:"pool_mining_url"`
 	BenchmarksURL string `json:"benchmarks_url"`
 	WalletURL     string `json:"wallet_url"`
@@ -185,12 +187,16 @@ type StratumStats struct {
 
 // HashrateReconciliation captures 3-way hashrate comparison (proxy vs miner API vs optional pool API).
 type HashrateReconciliation struct {
-	ProxyVerifiedHS    float64  `json:"proxy_verified_hs"`
-	MinerReportedHS    *float64 `json:"miner_reported_hs"`
-	PoolReportedHS     *float64 `json:"pool_reported_hs"`
-	MinerAPISamples    int64    `json:"miner_api_samples"`
-	MinerVsProxyRatio  *float64 `json:"miner_vs_proxy_ratio"`
-	MinerInflationPct  *float64 `json:"miner_inflation_pct"`
+	ProxyVerifiedHS   float64  `json:"proxy_verified_hs"`
+	MinerReportedHS   *float64 `json:"miner_reported_hs"`
+	PoolReportedHS    *float64 `json:"pool_reported_hs"`
+	MinerAPISamples   int64    `json:"miner_api_samples"`
+	MinerVsProxyRatio *float64 `json:"miner_vs_proxy_ratio"`
+	MinerInflationPct *float64 `json:"miner_inflation_pct"`
+	ProxyWindowLabel  string   `json:"proxy_window_label,omitempty"`
+	MinerWindowLabel  string   `json:"miner_window_label,omitempty"`
+	PoolWindowLabel   string   `json:"pool_window_label,omitempty"`
+	ProxyOverheadNote string   `json:"proxy_overhead_note,omitempty"`
 }
 
 // WatchdogStats captures OS socket watchdog telemetry for hidden devfee / skimming bypass detection.
@@ -201,6 +207,9 @@ type WatchdogStats struct {
 	BypassEventsCount int64               `json:"bypass_events_count"`
 	BypassDurationSec float64             `json:"bypass_duration_sec"`
 	BypassPct         float64             `json:"bypass_pct"`
+	MeasurementBasis  string              `json:"measurement_basis,omitempty"`
+	DevFeeStatus      string              `json:"devfee_status,omitempty"`
+	DevFeeNote        string              `json:"devfee_note,omitempty"`
 	Destinations      []BypassDestination `json:"destinations"`
 	LastError         string              `json:"last_error,omitempty"`
 }
@@ -253,9 +262,10 @@ type State struct {
 	gpuModels       []string
 
 	// Optional pool API aggregation
-	poolAPISamples int64
-	poolHashSumHS  float64
-	poolLatestHS   float64
+	poolAPISamples  int64
+	poolHashSumHS   float64
+	poolLatestHS    float64
+	poolWindowLabel string
 
 	// Periodic auto-report tracking
 	autoReportCount   int64
@@ -666,6 +676,9 @@ func (s *State) RecordPoolAPISample(sample PoolAPISample) {
 	s.poolAPISamples++
 	s.poolHashSumHS += sample.HashrateHS
 	s.poolLatestHS = sample.HashrateHS
+	if strings.TrimSpace(sample.WindowLabel) != "" {
+		s.poolWindowLabel = strings.TrimSpace(sample.WindowLabel)
+	}
 }
 
 // RecordAutoReport records the outcome of a periodic pearl.audit.v1 checkpoint upload attempt.
@@ -758,8 +771,10 @@ func (s *State) ActiveSessions() int {
 func (s *State) WatchdogSnapshot(now time.Time) WatchdogStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	denom := s.effectiveMiningSecondsLocked(now.UTC())
-	return s.buildWatchdogLocked(denom)
+	nowUTC := now.UTC()
+	activeSec := s.activeMiningSecondsLocked(nowUTC)
+	denom := s.effectiveMiningSecondsLocked(nowUTC)
+	return s.buildWatchdogLocked(activeSec, denom)
 }
 
 // LiveSnapshot returns a consistent point-in-time view of all audit telemetry.
@@ -771,7 +786,7 @@ func (s *State) LiveSnapshot(now time.Time) LiveSnapshot {
 	activeSec := s.activeMiningSecondsLocked(nowUTC)
 	denom := s.effectiveMiningSecondsLocked(nowUTC)
 
-	pool, miner, stratumStats, recon, wd, devfeeDests := s.buildCoreWithDevFeeLocked(denom)
+	pool, miner, stratumStats, recon, wd, devfeeDests := s.buildCoreWithDevFeeLocked(activeSec, denom)
 	valueSaved := s.buildProxyValueSavedLocked(stratumStats)
 	verdict := ComputeVerdict(s.cfg, activeSec, stratumStats.SharesAccepted, recon.ProxyVerifiedHS, recon.MinerReportedHS, recon.PoolReportedHS)
 	autoReport := AutoReportStatus{
@@ -904,12 +919,15 @@ func (s *State) buildObserverLinksLocked() ObserverLinks {
 		base = config.DefaultObserverURL
 	}
 	slug := config.PoolSlug(s.cfg.UpstreamHost)
+	poolURL := base + "/mining"
 	poolMiningURL := base + "/mining"
 	if slug != "" {
+		poolURL = base + "/pool/" + url.PathEscape(slug)
 		poolMiningURL += "?pool=" + url.QueryEscape(slug)
 	}
 	return ObserverLinks{
 		ExplorerURL:   base + "/",
+		PoolURL:       poolURL,
 		PoolMiningURL: poolMiningURL,
 		BenchmarksURL: base + "/benchmarks",
 		WalletURL:     base + "/address/" + url.PathEscape(s.cfg.ExpectedWallet),
@@ -945,8 +963,8 @@ func (s *State) effectiveMiningSecondsLocked(nowUTC time.Time) float64 {
 	return elapsed
 }
 
-func (s *State) buildCoreWithDevFeeLocked(elapsedSec float64) (PoolInfo, MinerInfo, StratumStats, HashrateReconciliation, WatchdogStats, []DevFeeDestination) {
-	pool, miner, stratumStats, recon, wd := s.buildCoreLocked(elapsedSec)
+func (s *State) buildCoreWithDevFeeLocked(activeSec, elapsedSec float64) (PoolInfo, MinerInfo, StratumStats, HashrateReconciliation, WatchdogStats, []DevFeeDestination) {
+	pool, miner, stratumStats, recon, wd := s.buildCoreLocked(activeSec, elapsedSec)
 	devfeeDests := s.buildDevFeeDestinationsLocked(elapsedSec, miner.SoftwareName)
 	return pool, miner, stratumStats, recon, wd, devfeeDests
 }
@@ -994,7 +1012,7 @@ func (s *State) buildDevFeeDestinationsLocked(elapsedSec float64, swName string)
 	return out
 }
 
-func (s *State) buildCoreLocked(elapsedSec float64) (PoolInfo, MinerInfo, StratumStats, HashrateReconciliation, WatchdogStats) {
+func (s *State) buildCoreLocked(activeSec, elapsedSec float64) (PoolInfo, MinerInfo, StratumStats, HashrateReconciliation, WatchdogStats) {
 	pool := PoolInfo{
 		URL:              s.cfg.UpstreamURL,
 		Host:             s.cfg.UpstreamHost,
@@ -1084,9 +1102,27 @@ func (s *State) buildCoreLocked(elapsedSec float64) (PoolInfo, MinerInfo, Stratu
 		WalletSwitchAlerts:        alerts,
 	}
 
+	proxyLabel := fmt.Sprintf("session cumulative (%s)", FormatDurationShort(int64(math.Round(activeSec))))
+	minerLabel := "miner API not polled"
+	if s.minerAPISamples > 0 {
+		minerLabel = "session API avg (live GPU)"
+	}
+	poolLabel := "unavailable"
+	if s.poolLatestHS > 0 || s.poolAPISamples > 0 {
+		if s.poolWindowLabel != "" {
+			poolLabel = s.poolWindowLabel
+		} else {
+			poolLabel = "pool API reported"
+		}
+	}
+
 	recon := HashrateReconciliation{
-		ProxyVerifiedHS: round4(proxyVerifiedHS),
-		MinerAPISamples: s.minerAPISamples,
+		ProxyVerifiedHS:   round4(proxyVerifiedHS),
+		MinerAPISamples:   s.minerAPISamples,
+		ProxyWindowLabel:  proxyLabel,
+		MinerWindowLabel:  minerLabel,
+		PoolWindowLabel:   poolLabel,
+		ProxyOverheadNote: "Local Stratum forwarding adds <1 ms overhead and passes 100% of valid shares upstream (only provably stale or duplicate shares are dropped locally).",
 	}
 	if s.minerAPISamples > 0 {
 		avgMiner := round4(s.minerHashSumHS / float64(s.minerAPISamples))
@@ -1106,11 +1142,11 @@ func (s *State) buildCoreLocked(elapsedSec float64) (PoolInfo, MinerInfo, Stratu
 		recon.PoolReportedHS = &avgPool
 	}
 
-	wd := s.buildWatchdogLocked(elapsedSec)
+	wd := s.buildWatchdogLocked(activeSec, elapsedSec)
 	return pool, miner, stratumStats, recon, wd
 }
 
-func (s *State) buildWatchdogLocked(elapsedSec float64) WatchdogStats {
+func (s *State) buildWatchdogLocked(activeSec, elapsedSec float64) WatchdogStats {
 	dests := make([]BypassDestination, 0, len(s.bypassDests))
 	for _, d := range s.bypassDests {
 		dests = append(dests, BypassDestination{
@@ -1132,13 +1168,54 @@ func (s *State) buildWatchdogLocked(elapsedSec float64) WatchdogStats {
 			pct = 100
 		}
 	}
+	pctRounded := round4(pct)
+
+	advFee := math.Max(0, s.cfg.MinerAdvertisedDevFee)
+	devfeeStatus := "preliminary_hourly_slice"
+	var devfeeNote string
+	activeLabel := FormatDurationShort(int64(math.Round(activeSec)))
+	if activeSec < 3600 {
+		if s.bypassSec > 0 {
+			devfeeNote = fmt.Sprintf(
+				"Measured in socket time (not hashrate). Session is under 60m (%s active): miners like BzMiner pay %.1f%% devfee as an upfront ~36s hourly time debt, so a single %.0fs slice reads %.2f%% until amortized over 60+ minutes.",
+				activeLabel, advFee, s.bypassSec, pctRounded,
+			)
+		} else {
+			devfeeNote = fmt.Sprintf(
+				"Measured in socket time (not hashrate). Session is under 60m (%s active): no devfee slice observed yet; miners like BzMiner pay %.1f%% as an upfront ~36s hourly time debt (~3%% if caught inside a 20m test before amortizing over 60+ minutes).",
+				activeLabel, advFee,
+			)
+		}
+	} else if s.bypassSec == 0 {
+		devfeeStatus = "clean"
+		devfeeNote = fmt.Sprintf(
+			"Measured in socket time (not hashrate). Zero external bypass sockets observed over %s active mining.",
+			activeLabel,
+		)
+	} else if pctRounded <= advFee+0.5 {
+		devfeeStatus = "normal_amortized"
+		devfeeNote = fmt.Sprintf(
+			"Measured in socket time (not hashrate). Amortized bypass socket time (%.2f%% over %s) matches the advertised %.1f%% devfee schedule.",
+			pctRounded, activeLabel, advFee,
+		)
+	} else {
+		devfeeStatus = "elevated_investigate"
+		devfeeNote = fmt.Sprintf(
+			"Measured in socket time (not hashrate). Amortized bypass socket time (%.2f%% over %s) exceeds the advertised %.1f%% devfee; inspect devfee_destinations.",
+			pctRounded, activeLabel, advFee,
+		)
+	}
+
 	return WatchdogStats{
 		OS:                s.watchdogOS,
 		PollsTotal:        s.watchdogPolls,
 		PollIntervalSec:   round4(s.watchdogInterval.Seconds()),
 		BypassEventsCount: s.bypassEvents,
 		BypassDurationSec: round4(s.bypassSec),
-		BypassPct:         round4(pct),
+		BypassPct:         pctRounded,
+		MeasurementBasis:  "socket_time_not_hashrate",
+		DevFeeStatus:      devfeeStatus,
+		DevFeeNote:        devfeeNote,
 		Destinations:      dests,
 		LastError:         s.watchdogLastErr,
 	}

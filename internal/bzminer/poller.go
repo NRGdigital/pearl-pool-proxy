@@ -190,8 +190,13 @@ func (p *Poller) FetchPoolOnce(ctx context.Context) (audit.PoolAPISample, error)
 			lastErr = err
 			continue
 		}
-		if hs := extractPoolHashrate(raw, worker); hs > 0 {
-			return audit.PoolAPISample{Timestamp: time.Now().UTC(), HashrateHS: hs}, nil
+		hs, winLabel := extractPoolHashrate(raw, worker)
+		if hs > 0 {
+			return audit.PoolAPISample{
+				Timestamp:   time.Now().UTC(),
+				HashrateHS:  hs,
+				WindowLabel: winLabel,
+			}, nil
 		}
 		lastErr = errors.New("pool API reported 0 or no matching hashrate")
 	}
@@ -201,9 +206,22 @@ func (p *Poller) FetchPoolOnce(ctx context.Context) (audit.PoolAPISample, error)
 	return audit.PoolAPISample{}, lastErr
 }
 
-func extractPoolHashrate(raw map[string]any, worker string) float64 {
+func poolWindowLabel(key string) string {
+	switch key {
+	case "hashrate5m":
+		return "5m rolling"
+	case "hashrate1h":
+		return "1h rolling"
+	case "hashrate24h":
+		return "24h rolling"
+	default:
+		return "pool API reported"
+	}
+}
+
+func extractPoolHashrate(raw map[string]any, worker string) (float64, string) {
 	if raw == nil {
-		return 0
+		return 0, ""
 	}
 	keys := []string{"hashrate5m", "hashrate1h", "hashrate", "hashrate_hs", "poolHashrate", "hashrate24h"}
 	if worker != "" {
@@ -217,7 +235,7 @@ func extractPoolHashrate(raw map[string]any, worker string) float64 {
 				if strings.EqualFold(strings.TrimSpace(name), worker) {
 					for _, k := range keys {
 						if f, ok := toFloatFlexible(wm[k]); ok && f > 0 {
-							return f
+							return f, poolWindowLabel(k)
 						}
 					}
 				}
@@ -226,10 +244,10 @@ func extractPoolHashrate(raw map[string]any, worker string) float64 {
 	}
 	for _, k := range keys {
 		if f, ok := toFloatFlexible(raw[k]); ok && f > 0 {
-			return f
+			return f, poolWindowLabel(k)
 		}
 	}
-	return 0
+	return 0, ""
 }
 
 func (p *Poller) httpGet(ctx context.Context, url string) ([]byte, error) {
