@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	Version                  = "1.2.1"
+	Version                  = "1.2.2"
 	DefaultListen            = "0.0.0.0:3333"
 	DefaultUpstream          = "stratum+tcp://prl.gpupool.org:3336"
 	DefaultWallet            = "prl1ppdrg3kh7226w5ttlrnj3jhxhwxl4arewhvgsjxu5d63vahudkneq4phzun"
@@ -101,7 +101,10 @@ func Parse(args []string) (*Config, error) {
 	fs.BoolVar(&cfg.DisableBzMiner, "no-bzminer", false, "Disable BzMiner local HTTP API poller")
 	fs.BoolVar(&cfg.DisableObserverPoll, "no-observer-poll", false, "Disable background Pearl Observer network difficulty and won-pearl poller")
 	fs.BoolVar(&cfg.DisablePoolAPI, "no-pool-api", false, "Disable automatic pool worker API polling (e.g. GPUpool 3-way reconciliation)")
-	fs.BoolVar(&cfg.DisableAutoReport, "no-report", false, "Disable automatic periodic pearl.audit.v1 checkpoint reporting to Pearl Observer")
+	var autoReport bool
+	var noReport bool
+	fs.BoolVar(&autoReport, "auto-report", false, "Opt in to automatic periodic pearl.audit.v1 checkpoint uploads to Pearl Observer (for 24/7 headless rigs; default is local-only)")
+	fs.BoolVar(&noReport, "no-report", false, "Keep local-only mode without automatic checkpoint uploads (default)")
 	fs.IntVar(&cfg.MinBaselineSec, "min-baseline-sec", DefaultMinBaselineSec, "Minimum active mining seconds required before statistical verdict & full dashboard report")
 	fs.IntVar(&cfg.MinBaselineShares, "min-baseline-shares", DefaultMinBaselineShares, "Minimum accepted shares required before statistical verdict & full dashboard report")
 	fs.IntVar(&cfg.VerifiedShares, "verified-shares", DefaultVerifiedShares, "Accepted shares threshold for high-confidence benchmark status")
@@ -111,6 +114,7 @@ func Parse(args []string) (*Config, error) {
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
+	cfg.DisableAutoReport = !autoReport || noReport
 	if cfg.ShowVersion {
 		return cfg, nil
 	}

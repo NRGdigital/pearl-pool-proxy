@@ -90,10 +90,10 @@ func main() {
 		logger.Printf("  Pool telemetry : %s", poolURLs[0])
 	}
 	if !cfg.DisableAutoReport {
-		logger.Printf("  Auto-report    : enabled (every %s after baseline -> %s; pass --no-report to opt out)", cfg.ReportInterval, cfg.ReportURL)
+		logger.Printf("  Auto-report    : enabled via --auto-report (every %s after baseline -> %s)", cfg.ReportInterval, cfg.ReportURL)
 		logger.Printf("  Value exchange : local stale/duplicate share dropping protects your rig in exchange for anonymous pearl.audit.v1 benchmark checkpoints")
 	} else {
-		logger.Printf("  Auto-report    : disabled (--no-report)")
+		logger.Printf("  Auto-report    : local-only (default — no receipts uploaded without explicit consent; pass --auto-report for 24/7 headless checkpoints)")
 	}
 	if !cfg.DisableBzMiner {
 		logger.Printf("  BzMiner poller : %s (every %s)", cfg.BzMinerURL, cfg.BzMinerInterval)

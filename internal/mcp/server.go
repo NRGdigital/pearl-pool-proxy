@@ -89,7 +89,7 @@ func (s *Server) Start(ctx context.Context) (net.Addr, error) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	setCORS(w)
+	setBrowserCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -111,7 +111,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuditLive(w http.ResponseWriter, r *http.Request) {
-	setCORS(w)
+	setBrowserCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -658,4 +658,22 @@ func setCORS(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id")
+}
+
+// setBrowserCORS configures CORS and Private Network Access (PNA) headers so https://pearl.observer
+// (and local dev servers) can detect http://127.0.0.1:3334 without preflight failure.
+func setBrowserCORS(w http.ResponseWriter, r *http.Request) {
+	allowedOrigin := config.DefaultObserverURL
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == config.DefaultObserverURL ||
+		strings.HasPrefix(origin, "http://127.0.0.1:") ||
+		strings.HasPrefix(origin, "http://localhost:") {
+		allowedOrigin = origin
+	}
+	w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
+	w.Header().Set("Access-Control-Allow-Private-Network", "true")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept")
+	w.Header().Add("Vary", "Origin")
+	w.Header().Add("Vary", "Access-Control-Request-Private-Network")
 }

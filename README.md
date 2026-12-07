@@ -25,16 +25,15 @@ Drop `pearl-pool-proxy` into any Windows or Linux mining rig folder, point your 
    - **Windows**: `tasklist /FO CSV /NH` + `netstat -ano -p TCP`
    - **Linux**: `ss -tnp`
    - Flags any non-local outbound TCP connection from the monitored miner process (`bzminer` by default) bypassing the proxy — even if the external devfee server uses port `3333` or `443` — tracking diversion events, total seconds, percentage, and remote `ip:port` destinations.
-6. **Signed `pearl.audit.v1` Receipts, Statistical Verdict & Always-On Checkpoints**
+6. **Signed `pearl.audit.v1` Receipts, Statistical Verdict & Local-Only Default**
    - Automatically resolves the running miner executable's full path (native Win32 `QueryFullProcessImageNameW` with PowerShell/CIM fallback on Windows; `/proc/<pid>/exe` on Linux) and computes its SHA-256 once per PID when `--miner-bin` is omitted.
    - Computes exact two-sided 95% Poisson confidence bounds on `proxy_verified_hs` and requires a configurable baseline (`--min-baseline-sec 1200`, `--min-baseline-shares 15`, `--verified-shares 100`) before issuing `normal_within_luck` vs `investigate_gap` verdicts (accounting for advertised devfee + 2% job-switch overhead).
    - Auto-polls GPUpool's public worker API when upstream host matches `*.gpupool.org` to populate `pool_reported_hs` natively for 3-way reconciliation.
-   - Classifies observed external sockets as `devfee_destinations` (`known_devfee` vs `unverified_external`), saves canonical JSON receipts (`audit_receipt_<id>.json`) with deterministic `receipt_sha256`, and uploads periodic checkpoints to `https://api.pearl.observer/v1/audits` once baseline completes (`--report-interval 1h`; `--no-report` to opt out).
+   - Runs **local-only by default** (`--no-report` behavior — no audit receipts are uploaded automatically without explicit consent; opt in via `--auto-report` for 24/7 headless rigs, or submit interactively with `submit_audit_receipt`), classifying `devfee_destinations` (`known_devfee` vs `unverified_external`) and computing deterministic `receipt_sha256`.
 7. **Rolling Time-Series, Won-Pearl Tracking & Direct Explorer Links**
    - Records 1-minute rolling `timeseries` buckets (`ts`, `miner_reported_hs`, `proxy_verified_hs`, `avg_rtt_ms`, `bypass_active`), tracks `pearls_won` (shares meeting network difficulty or coinbase blocks indexed for `expected_wallet` via `api.pearl.observer`), exposes explicit hashrate window labels + `<1 ms` overhead reassurance and socket-time devfee notes (`preliminary_hourly_slice` under 60m), and includes clickable `pearl.observer` deep links (`pool_url` -> `/pool/<id>`, `pool_mining_url`, `benchmarks_url`, `wallet_url`, `pearl_url`).
-8. **Built-In Streamable HTTP MCP Endpoint & Baseline-Gated MCP App (`127.0.0.1:3334`)**
-   - `GET /health` — liveness & session count
-   - `GET /audit/live` — full live audit snapshot (`verdict`, `proxy_value_saved`, `devfee_destinations`, `timeseries`, `pearls_won`, `links`)
+8. **Built-In Streamable HTTP MCP Endpoint & Browser Live Detection (`127.0.0.1:3334`)**
+   - `GET /health` & `GET /audit/live` — liveness, session count, and full audit snapshot with `Access-Control-Allow-Origin: https://pearl.observer` and `Access-Control-Allow-Private-Network: true` so `https://pearl.observer` detects your running proxy directly in your browser.
    - `POST /mcp` — Streamable HTTP JSON-RPC 2.0 MCP server supporting both MCP `2026-07-28` (`server/discover`) and `2025-11-25` (`initialize`): `check_audit_status` (no widget), `get_live_audit` (no-widget alias), `get_audit_report` (linked to zero-CDN monochrome + rose MCP App `ui://pearl-observer/live-audit.html`), `check_devfee_bypass`, and `submit_audit_receipt`.
 
 ---
@@ -105,8 +104,9 @@ Invoke-RestMethod http://127.0.0.1:3334/audit/live
 | `--min-baseline-sec` | `1200` | Minimum active mining seconds required before statistical verdict & full dashboard report |
 | `--min-baseline-shares` | `15` | Minimum accepted shares required before statistical verdict & full dashboard report |
 | `--verified-shares` | `100` | Accepted shares threshold for `high_confidence` verdict |
-| `--report-interval` | `1h` | Periodic checkpoint upload interval after baseline completion |
-| `--no-report` | `false` | Opt out of automatic periodic checkpoint reporting to Pearl Observer |
+| `--report-interval` | `1h` | Periodic checkpoint upload interval after baseline completion (when `--auto-report` is enabled) |
+| `--auto-report` | `false` | Opt in to automatic periodic checkpoint uploads to Pearl Observer (for 24/7 headless rigs) |
+| `--no-report` | `true` (default) | Keep local-only mode without automatic checkpoint uploads |
 | `--no-pool-api` | `false` | Disable automatic GPUpool public worker API polling |
 | `--audit-duration` | `0` | Optional duration (e.g. `1h`) for one-shot scheduled receipt save & POST |
 | `--receipt-dir` | `.` | Directory for `audit_receipt_<id>.json` files |

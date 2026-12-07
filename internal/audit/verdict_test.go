@@ -146,9 +146,32 @@ func TestAutoReporterRespectsBaselineIntervalAndOptOut(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
+
+	// Default configuration must remain local-only (no automatic uploads without explicit --auto-report).
+	cfgDefault, err := config.Parse([]string{
+		"--no-watchdog",
+		"--no-bzminer",
+		"--receipt-dir", dir,
+		"--report-url", srv.URL,
+		"--min-baseline-sec", "0",
+		"--min-baseline-shares", "0",
+	})
+	if err != nil {
+		t.Fatalf("config.Parse default: %v", err)
+	}
+	if !cfgDefault.DisableAutoReport {
+		t.Fatalf("expected default mode to be local-only (DisableAutoReport=true)")
+	}
+	stateDefault := NewState(cfgDefault)
+	repDefault := NewAutoReporter(cfgDefault, stateDefault, srv.Client(), time.Second, nil)
+	if _, sent := repDefault.Step(context.Background(), time.Now().UTC().Add(time.Minute)); sent || hits.Load() != 0 {
+		t.Fatalf("default local-only mode submitted unexpectedly without --auto-report")
+	}
+
 	cfg, err := config.Parse([]string{
 		"--no-watchdog",
 		"--no-bzminer",
+		"--auto-report",
 		"--receipt-dir", dir,
 		"--report-url", srv.URL,
 		"--min-baseline-sec", "10",
@@ -157,6 +180,9 @@ func TestAutoReporterRespectsBaselineIntervalAndOptOut(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("config.Parse: %v", err)
+	}
+	if cfg.DisableAutoReport {
+		t.Fatalf("expected --auto-report to enable periodic reporting")
 	}
 	state := NewState(cfg)
 	t0 := state.StartedAt()
@@ -192,8 +218,8 @@ func TestAutoReporterRespectsBaselineIntervalAndOptOut(t *testing.T) {
 		t.Fatalf("unexpected auto_report snapshot: %+v", snap.AutoReport)
 	}
 
-	// --no-report opt-out must never submit.
-	cfgOff, _ := config.Parse([]string{"--no-watchdog", "--no-bzminer", "--no-report", "--report-url", srv.URL, "--min-baseline-sec", "0", "--min-baseline-shares", "0"})
+	// --no-report explicitly overrides --auto-report and must never submit.
+	cfgOff, _ := config.Parse([]string{"--no-watchdog", "--no-bzminer", "--auto-report", "--no-report", "--report-url", srv.URL, "--min-baseline-sec", "0", "--min-baseline-shares", "0"})
 	stateOff := NewState(cfgOff)
 	repOff := NewAutoReporter(cfgOff, stateOff, srv.Client(), time.Second, nil)
 	if _, sent := repOff.Step(context.Background(), time.Now().UTC().Add(time.Minute)); sent || hits.Load() != 2 {

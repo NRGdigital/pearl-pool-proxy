@@ -59,18 +59,48 @@ func TestMCPEndpointsAndTools(t *testing.T) {
 	srv := NewServer(cfg, state, wd, nil)
 	h := srv.Handler()
 
-	// 1. /health
+	// 1. /health (GET + CORS & Private Network Access headers)
+	healthReq := httptest.NewRequest(http.MethodGet, "/health", nil)
+	healthReq.Header.Set("Origin", "https://pearl.observer")
 	healthRec := httptest.NewRecorder()
-	h.ServeHTTP(healthRec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	h.ServeHTTP(healthRec, healthReq)
 	if healthRec.Code != http.StatusOK || !strings.Contains(healthRec.Body.String(), `"status":"ok"`) {
 		t.Fatalf("unexpected /health response: %d %s", healthRec.Code, healthRec.Body.String())
 	}
+	if healthRec.Header().Get("Access-Control-Allow-Origin") != "https://pearl.observer" ||
+		healthRec.Header().Get("Access-Control-Allow-Private-Network") != "true" {
+		t.Fatalf("missing CORS/PNA headers on /health: origin=%q pna=%q",
+			healthRec.Header().Get("Access-Control-Allow-Origin"),
+			healthRec.Header().Get("Access-Control-Allow-Private-Network"))
+	}
 
-	// 2. /audit/live
+	// 2. /audit/live (GET + OPTIONS PNA preflight for https://pearl.observer)
+	preflightReq := httptest.NewRequest(http.MethodOptions, "/audit/live", nil)
+	preflightReq.Header.Set("Origin", "https://pearl.observer")
+	preflightReq.Header.Set("Access-Control-Request-Private-Network", "true")
+	preflightRec := httptest.NewRecorder()
+	h.ServeHTTP(preflightRec, preflightReq)
+	if preflightRec.Code != http.StatusNoContent ||
+		preflightRec.Header().Get("Access-Control-Allow-Origin") != "https://pearl.observer" ||
+		preflightRec.Header().Get("Access-Control-Allow-Private-Network") != "true" {
+		t.Fatalf("unexpected OPTIONS /audit/live PNA response: %d origin=%q pna=%q",
+			preflightRec.Code,
+			preflightRec.Header().Get("Access-Control-Allow-Origin"),
+			preflightRec.Header().Get("Access-Control-Allow-Private-Network"))
+	}
+
+	liveReq := httptest.NewRequest(http.MethodGet, "/audit/live", nil)
+	liveReq.Header.Set("Origin", "https://pearl.observer")
 	liveRec := httptest.NewRecorder()
-	h.ServeHTTP(liveRec, httptest.NewRequest(http.MethodGet, "/audit/live", nil))
+	h.ServeHTTP(liveRec, liveReq)
 	if liveRec.Code != http.StatusOK || !strings.Contains(liveRec.Body.String(), `"proxy_version"`) {
 		t.Fatalf("unexpected /audit/live response: %d %s", liveRec.Code, liveRec.Body.String())
+	}
+	if liveRec.Header().Get("Access-Control-Allow-Origin") != "https://pearl.observer" ||
+		liveRec.Header().Get("Access-Control-Allow-Private-Network") != "true" {
+		t.Fatalf("missing CORS/PNA headers on /audit/live: origin=%q pna=%q",
+			liveRec.Header().Get("Access-Control-Allow-Origin"),
+			liveRec.Header().Get("Access-Control-Allow-Private-Network"))
 	}
 
 	// 3. MCP 2026-07-28 stateless server/discover

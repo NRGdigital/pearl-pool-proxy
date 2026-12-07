@@ -25,8 +25,8 @@ Zero third-party Go modules are permitted. Keep `go.mod` free of external `requi
    - Once `verdict.baseline_ready == true` (or when previewing explicitly with `{"force_preview": true}`), call `get_audit_report` to surface the full statistical Poisson verdict, signed `pearl.audit.v1` receipt, and interactive dashboard (`ui://pearl-observer/live-audit.html`).
    - Call `check_devfee_bypass` (`{"scan_now": true}`) to confirm whether outbound TCP sockets match verified devfee endpoints (`known_devfee`) vs `unverified_external`.
 5. **Save & submit signed receipt**:
-   - Periodic checkpoints auto-submit after baseline completion every `--report-interval` (default `1h`; pass `--no-report` to opt out).
-   - Or invoke `submit_audit_receipt` manually (`{"dry_run": true}` for local persistence, `{"dry_run": false}` to POST to `https://api.pearl.observer/v1/audits`).
+   - Local-only mode (`--no-report`) is the default so no receipts are uploaded automatically without explicit consent; pass `--auto-report` only for 24/7 headless rigs wanting periodic `--report-interval` (`1h`) checkpoints.
+   - Or invoke `submit_audit_receipt` manually (`{"dry_run": true}` for local persistence, `{"dry_run": false}` to POST to `https://api.pearl.observer/v1/audits`) after user confirmation.
 
 ## Package Layout
 
