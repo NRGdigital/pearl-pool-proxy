@@ -23,6 +23,7 @@ const (
 	defaultProtocolVersion = "2025-11-25"
 	latestProtocolVersion  = "2026-07-28"
 	maxMCPBodyBytes        = 1 * 1024 * 1024
+	maxHeartbeatBodyBytes  = 256 * 1024
 )
 
 // Server serves /health, /audit/live, and Streamable HTTP JSON-RPC 2.0 /mcp.
@@ -64,6 +65,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/audit/live", s.handleAuditLive)
+	mux.HandleFunc("/agent/heartbeat", s.handleAgentHeartbeat)
 	mux.HandleFunc("/mcp", s.handleMCP)
 	return mux
 }
@@ -98,15 +100,58 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	now := time.Now().UTC()
+	snap := s.state.LiveSnapshot(now)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"service":         "pearl-pool-proxy",
 		"proxy_version":   config.Version,
-		"uptime_sec":      int64(time.Since(s.state.StartedAt()).Seconds()),
+		"setup_mode":      snap.SetupMode,
+		"uptime_sec":      snap.UptimeSec,
 		"listen":          s.cfg.ListenAddr,
 		"upstream":        s.cfg.UpstreamURL,
 		"expected_wallet": s.cfg.ExpectedWallet,
-		"active_sessions": s.state.ActiveSessions(),
+		"active_sessions": snap.ActiveSessions,
+		"worker_count":    snap.WorkerCount,
+		"workers":         snap.Workers,
+		"gpus":            snap.GPUs,
+		"capabilities":    snap.Capabilities,
+		"warnings":        snap.Warnings,
+	})
+}
+
+func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxHeartbeatBodyBytes+1))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "failed to read heartbeat body"})
+		return
+	}
+	if len(body) > maxHeartbeatBodyBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "heartbeat payload too large"})
+		return
+	}
+	var hb audit.AgentHeartbeat
+	if err := json.Unmarshal(body, &hb); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "malformed heartbeat JSON"})
+		return
+	}
+	if strings.TrimSpace(hb.WorkerPrefix) == "" && strings.TrimSpace(hb.Hostname) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "worker_prefix or hostname is required"})
+		return
+	}
+	gpuCount, matched := s.state.RecordAgentHeartbeat(hb)
+	if matched == nil {
+		matched = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":          "ok",
+		"worker_prefix":   strings.ToLower(strings.TrimSpace(hb.WorkerPrefix)),
+		"gpu_count":       gpuCount,
+		"matched_workers": matched,
 	})
 }
 
@@ -358,14 +403,20 @@ func (s *Server) handleToolCall(ctx context.Context, w http.ResponseWriter, req 
 				"message":                 msg,
 				"status":                  snap.Status,
 				"proxy_version":           snap.ProxyVersion,
+				"setup_mode":              snap.SetupMode,
 				"started_at":              snap.StartedAt,
 				"captured_at":             snap.CapturedAt,
 				"uptime_sec":              snap.UptimeSec,
 				"active_mining_sec":       snap.ActiveMiningSec,
 				"active_sessions":         snap.ActiveSessions,
+				"worker_count":            snap.WorkerCount,
 				"pool":                    snap.Pool,
 				"miner":                   snap.Miner,
 				"stratum":                 snap.Stratum,
+				"workers":                 snap.Workers,
+				"gpus":                    snap.GPUs,
+				"capabilities":            snap.Capabilities,
+				"warnings":                snap.Warnings,
 				"hashrate_reconciliation": snap.HashrateReconciliation,
 				"devfee_watchdog":         snap.DevFeeWatchdog,
 				"devfee_destinations":     snap.DevFeeDestinations,
@@ -389,14 +440,20 @@ func (s *Server) handleToolCall(ctx context.Context, w http.ResponseWriter, req 
 			"preview_mode":            !reportReady && args.ForcePreview,
 			"status":                  snap.Status,
 			"proxy_version":           snap.ProxyVersion,
+			"setup_mode":              snap.SetupMode,
 			"started_at":              snap.StartedAt,
 			"captured_at":             snap.CapturedAt,
 			"uptime_sec":              snap.UptimeSec,
 			"active_mining_sec":       snap.ActiveMiningSec,
 			"active_sessions":         snap.ActiveSessions,
+			"worker_count":            snap.WorkerCount,
 			"pool":                    snap.Pool,
 			"miner":                   snap.Miner,
 			"stratum":                 snap.Stratum,
+			"workers":                 snap.Workers,
+			"gpus":                    snap.GPUs,
+			"capabilities":            snap.Capabilities,
+			"warnings":                snap.Warnings,
 			"hashrate_reconciliation": snap.HashrateReconciliation,
 			"devfee_watchdog":         snap.DevFeeWatchdog,
 			"devfee_destinations":     snap.DevFeeDestinations,
@@ -437,14 +494,20 @@ func (s *Server) handleToolCall(ctx context.Context, w http.ResponseWriter, req 
 		snap := s.state.LiveSnapshot(now)
 		stats := snap.DevFeeWatchdog
 		verdict := "clean"
+		note := stats.DevFeeNote
 		if len(active) > 0 || stats.BypassEventsCount > 0 {
 			verdict = "bypass_detected"
+		} else if snap.SetupMode == config.ModeServer && s.wd == nil && stats.PollsTotal == 0 {
+			verdict = "not_applicable_server_mode"
+			note = "Server gateway mode disables local OS socket watching; attach --agent on individual rigs to forward per-rig socket telemetry."
 		}
 		payload := map[string]any{
+			"setup_mode":            snap.SetupMode,
+			"capabilities":          snap.Capabilities,
 			"verdict":               verdict,
 			"measurement_basis":     stats.MeasurementBasis,
 			"devfee_status":         stats.DevFeeStatus,
-			"devfee_note":           stats.DevFeeNote,
+			"devfee_note":           note,
 			"process_filter":        s.cfg.MinerProc,
 			"proxy_port":            s.cfg.ListenPort,
 			"active_bypass_sockets": active,
@@ -490,7 +553,7 @@ func toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "check_audit_status",
-			"description": "Return live Pearl Pool Proxy telemetry, statistical baseline readiness (progress_pct, estimated_remaining_sec), local stale/duplicate protection savings (proxy_value_saved), current devfee_destinations, and 95% Poisson CI verdict without rendering a dashboard widget.",
+			"description": "Return live Pearl Pool Proxy telemetry including setup_mode (rig vs server), worker_count, workers[], share-calibrated gpus[], capabilities, baseline readiness, proxy_value_saved, devfee_destinations, and 95% Poisson CI verdict without rendering a dashboard widget.",
 			"annotations": map[string]any{
 				"readOnlyHint":    true,
 				"destructiveHint": false,
@@ -505,7 +568,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "get_audit_report",
-			"description": "Return the full Pearl Pool Proxy audit report, signed pearl.audit.v1 receipt, statistical Poisson verdict, devfee stratum table, and interactive MCP App dashboard once baseline is ready (or when force_preview is true).",
+			"description": "Return the full Pearl Pool Proxy audit report, signed pearl.audit.v1 receipt, setup_mode/workers/gpus breakdown, statistical Poisson verdict, devfee stratum table, and interactive MCP App dashboard once baseline is ready (or when force_preview is true).",
 			"annotations": map[string]any{
 				"readOnlyHint":    true,
 				"destructiveHint": false,

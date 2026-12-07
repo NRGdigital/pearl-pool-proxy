@@ -56,6 +56,7 @@ type BzMinerSample struct {
 	AverageLatencyMS float64
 	WatchdogRestarts int64
 	GPUModels        []string
+	Devices          []GPUDeviceSample
 	PowerWatts       float64
 }
 
@@ -95,18 +96,57 @@ type ObserverLinks struct {
 	WalletURL     string `json:"wallet_url"`
 }
 
+// Capabilities describes which telemetry subsystems are active for the current setup_mode.
+type Capabilities struct {
+	SetupMode         string `json:"setup_mode"`
+	LocalMinerAPI     bool   `json:"local_miner_api"`
+	DevFeeWatchdog    bool   `json:"devfee_watchdog"`
+	BinaryAttestation bool   `json:"binary_attestation"`
+	MultiWorker       bool   `json:"multi_worker"`
+	RigAttachments    bool   `json:"rig_attachments"`
+	GPUTelemetry      bool   `json:"gpu_telemetry"`
+	AgentHeartbeat    bool   `json:"agent_heartbeat"`
+}
+
+// WorkerStats tracks per-worker Stratum shares, latency, and verified hashrate.
+type WorkerStats struct {
+	WorkerName                string   `json:"worker_name"`
+	RemoteIP                  string   `json:"remote_ip,omitempty"`
+	IsExternalLAN             bool     `json:"is_external_lan,omitempty"`
+	ActiveSessions            int      `json:"active_sessions"`
+	SessionsTotal             int64    `json:"sessions_total"`
+	SharesSubmittedToProxy    int64    `json:"shares_submitted_to_proxy"`
+	SharesForwardedUpstream   int64    `json:"shares_forwarded_upstream"`
+	SharesAccepted            int64    `json:"shares_accepted"`
+	SharesRejectedByPool      int64    `json:"shares_rejected_by_pool"`
+	SharesDroppedStaleLocal   int64    `json:"shares_dropped_stale_local"`
+	SharesDroppedDuplicateLoc int64    `json:"shares_dropped_duplicate_local"`
+	AcceptedDiffSum           float64  `json:"accepted_diff_sum"`
+	AcceptedWorkSum           string   `json:"accepted_work_sum"`
+	ProxyVerifiedHS           float64  `json:"proxy_verified_hs"`
+	AckRTTMS                  RTTStats `json:"ack_rtt_ms"`
+	LastSeenAt                int64    `json:"last_seen_at,omitempty"`
+	RigAttached               bool     `json:"rig_attached,omitempty"`
+}
+
 // LiveSnapshot is returned by /audit/live and the MCP get_live_audit tool.
 type LiveSnapshot struct {
 	Status                 string                 `json:"status"`
 	ProxyVersion           string                 `json:"proxy_version"`
+	SetupMode              string                 `json:"setup_mode"`
 	StartedAt              int64                  `json:"started_at"`
 	CapturedAt             int64                  `json:"captured_at"`
 	UptimeSec              int64                  `json:"uptime_sec"`
 	ActiveMiningSec        int64                  `json:"active_mining_sec"`
 	ActiveSessions         int                    `json:"active_sessions"`
+	WorkerCount            int                    `json:"worker_count"`
 	Pool                   PoolInfo               `json:"pool"`
 	Miner                  MinerInfo              `json:"miner"`
 	Stratum                StratumStats           `json:"stratum"`
+	Workers                []WorkerStats          `json:"workers"`
+	GPUs                   []GPUTelemetry         `json:"gpus"`
+	Capabilities           Capabilities           `json:"capabilities"`
+	Warnings               []string               `json:"warnings,omitempty"`
 	HashrateReconciliation HashrateReconciliation `json:"hashrate_reconciliation"`
 	DevFeeWatchdog         WatchdogStats          `json:"devfee_watchdog"`
 	DevFeeDestinations     []DevFeeDestination    `json:"devfee_destinations"`
@@ -283,10 +323,64 @@ type State struct {
 	bypassDests      map[string]*BypassDestination
 	watchdogLastErr  string
 
+	// Per-worker & per-rig farm tracking (v1.3.0)
+	workers         map[string]*workerTracker
+	sessionWorkers  map[uint64]string
+	sessionRemoteIP map[uint64]string
+	externalLANIPs  map[string]struct{}
+	rigs            map[string]*rigTelemetry
+
 	// 1-minute rolling timeseries & won-pearl tracking
 	tsBuckets         []*minuteBucket
 	networkDifficulty float64
 	pearlsWon         []PearlWon
+}
+
+type workerTracker struct {
+	name                   string
+	remoteIP               string
+	isExternalLAN          bool
+	activeSessions         int
+	sessionsTotal          int64
+	sharesSubmittedProxy   int64
+	sharesForwarded        int64
+	sharesAccepted         int64
+	sharesRejectedPool     int64
+	sharesDroppedStale     int64
+	sharesDroppedDuplicate int64
+	acceptedDiffSum        float64
+	acceptedWorkSum        *big.Int
+	rttSamples             int64
+	rttMinMS               float64
+	rttMaxMS               float64
+	rttSumMS               float64
+	rttRing                []float64
+	rttRingIdx             int
+	lastSeenAt             int64
+}
+
+type gpuAccumulator struct {
+	index         int
+	gpuName       string
+	vendor        string
+	samples       int64
+	reportedSumHS float64
+	lastHS        float64
+	powerSamples  int64
+	powerSumW     float64
+	lastPowerW    float64
+}
+
+type rigTelemetry struct {
+	rigID           string
+	softwareName    string
+	softwareVersion string
+	binarySHA256    string
+	samples         int64
+	hashrateSumHS   float64
+	latestHashrate  float64
+	lastPolledAt    int64
+	devices         map[int]*gpuAccumulator
 }
 
 type minuteBucket struct {
@@ -311,6 +405,11 @@ func NewState(cfg *config.Config) *State {
 		watchdogOS:       runtime.GOOS,
 		watchdogInterval: cfg.WatchdogInterval,
 		bypassDests:      make(map[string]*BypassDestination),
+		workers:          make(map[string]*workerTracker),
+		sessionWorkers:   make(map[uint64]string),
+		sessionRemoteIP:  make(map[uint64]string),
+		externalLANIPs:   make(map[string]struct{}),
+		rigs:             make(map[string]*rigTelemetry),
 		tsBuckets:        make([]*minuteBucket, 0, 64),
 		pearlsWon:        make([]PearlWon, 0),
 	}
@@ -325,11 +424,23 @@ func (s *State) StartedAt() time.Time {
 
 // OnSessionStart records a new miner TCP connection.
 func (s *State) OnSessionStart() uint64 {
-	return s.OnSessionStartAt(time.Now().UTC())
+	id, _ := s.OnSessionStartRemote("")
+	return id
+}
+
+// OnSessionStartRemote records a new miner TCP connection from remoteIP and returns (sessionID, externalLANWarn).
+func (s *State) OnSessionStartRemote(remoteIP string) (uint64, bool) {
+	return s.OnSessionStartAtRemote(time.Now().UTC(), remoteIP)
 }
 
 // OnSessionStartAt records a new miner TCP connection at an explicit timestamp.
 func (s *State) OnSessionStartAt(now time.Time) uint64 {
+	id, _ := s.OnSessionStartAtRemote(now, "")
+	return id
+}
+
+// OnSessionStartAtRemote records a new miner TCP connection from remoteIP at an explicit timestamp.
+func (s *State) OnSessionStartAtRemote(now time.Time, remoteIP string) (uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sessionsTotal > 0 && s.activeSessions == 0 {
@@ -340,7 +451,20 @@ func (s *State) OnSessionStartAt(now time.Time) uint64 {
 	}
 	s.activeSessions++
 	s.sessionsTotal++
-	return uint64(s.sessionsTotal)
+	id := uint64(s.sessionsTotal)
+
+	cleanIP := strings.TrimSpace(remoteIP)
+	if cleanIP != "" {
+		s.sessionRemoteIP[id] = cleanIP
+	}
+	warn := false
+	if cleanIP != "" && s.cfg.Mode == config.ModeRig && config.IsNonLoopbackAddr(cleanIP) {
+		if _, seen := s.externalLANIPs[cleanIP]; !seen {
+			s.externalLANIPs[cleanIP] = struct{}{}
+		}
+		warn = true
+	}
+	return id, warn
 }
 
 // OnSessionEnd records a closed miner TCP connection.
@@ -348,10 +472,28 @@ func (s *State) OnSessionEnd() {
 	s.OnSessionEndAt(time.Now().UTC())
 }
 
+// OnSessionEndSession closes a tracked session, decrementing its bound worker's active session count.
+func (s *State) OnSessionEndSession(sessionID uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if wKey, ok := s.sessionWorkers[sessionID]; ok {
+		if wt := s.workers[wKey]; wt != nil && wt.activeSessions > 0 {
+			wt.activeSessions--
+		}
+		delete(s.sessionWorkers, sessionID)
+	}
+	delete(s.sessionRemoteIP, sessionID)
+	s.onSessionEndLocked(time.Now().UTC())
+}
+
 // OnSessionEndAt records a closed miner TCP connection at an explicit timestamp.
 func (s *State) OnSessionEndAt(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.onSessionEndLocked(now)
+}
+
+func (s *State) onSessionEndLocked(now time.Time) {
 	if s.activeSessions > 0 {
 		s.activeSessions--
 		if s.activeSessions == 0 && !s.activeWindowStart.IsZero() {
@@ -361,6 +503,58 @@ func (s *State) OnSessionEndAt(now time.Time) {
 			s.activeWindowStart = time.Time{}
 		}
 	}
+}
+
+// BindSessionWorker associates sessionID with worker and initializes/updates per-worker stats.
+func (s *State) BindSessionWorker(sessionID uint64, worker string) {
+	worker = strings.TrimSpace(worker)
+	if worker == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.workerName = worker
+	wKey := strings.ToLower(worker)
+	prevKey := s.sessionWorkers[sessionID]
+	if prevKey == wKey {
+		if wt := s.workers[wKey]; wt != nil {
+			wt.lastSeenAt = time.Now().UTC().Unix()
+		}
+		return
+	}
+	if prevKey != "" {
+		if prev := s.workers[prevKey]; prev != nil && prev.activeSessions > 0 {
+			prev.activeSessions--
+		}
+	}
+	wt := s.ensureWorkerLocked(worker)
+	wt.activeSessions++
+	wt.sessionsTotal++
+	wt.lastSeenAt = time.Now().UTC().Unix()
+	if ip := s.sessionRemoteIP[sessionID]; ip != "" {
+		wt.remoteIP = ip
+		wt.isExternalLAN = config.IsNonLoopbackAddr(ip)
+	}
+	s.sessionWorkers[sessionID] = wKey
+}
+
+func (s *State) ensureWorkerLocked(worker string) *workerTracker {
+	w := strings.TrimSpace(worker)
+	if w == "" {
+		return nil
+	}
+	key := strings.ToLower(w)
+	wt, ok := s.workers[key]
+	if !ok {
+		wt = &workerTracker{
+			name:            w,
+			acceptedWorkSum: new(big.Int),
+			rttRing:         make([]float64, 0, 128),
+			lastSeenAt:      time.Now().UTC().Unix(),
+		}
+		s.workers[key] = wt
+	}
+	return wt
 }
 
 // SetDetectedBinaryAttestation records an auto-resolved miner executable SHA-256 (when --miner-bin was omitted)
@@ -427,6 +621,7 @@ func (s *State) RecordWorker(worker string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.workerName = worker
+	s.ensureWorkerLocked(worker)
 }
 
 // WorkerName returns the currently observed authorized worker name.
@@ -434,6 +629,44 @@ func (s *State) WorkerName() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.workerName
+}
+
+// WorkerNames returns all unique authorized worker names observed in this session (sorted).
+func (s *State) WorkerNames() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.workers) == 0 {
+		if strings.TrimSpace(s.workerName) != "" {
+			return []string{s.workerName}
+		}
+		return nil
+	}
+	names := make([]string, 0, len(s.workers))
+	for _, w := range s.workers {
+		names = append(names, w.name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// WorkerCount returns the number of unique workers seen (at least 1 when workerName is known).
+func (s *State) WorkerCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.workers) > 0 {
+		return len(s.workers)
+	}
+	if strings.TrimSpace(s.workerName) != "" {
+		return 1
+	}
+	return 0
+}
+
+// Capabilities returns the currently enabled subsystem capabilities for this proxy instance.
+func (s *State) Capabilities() Capabilities {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.buildCapabilitiesLocked()
 }
 
 // RecordNotify records a mining.notify broadcast from the upstream pool.
@@ -448,38 +681,77 @@ func (s *State) RecordNotify(cleanJobs bool) {
 
 // RecordShareSubmitted records a mining.submit received from the miner.
 func (s *State) RecordShareSubmitted() {
+	s.RecordShareSubmittedForWorker("")
+}
+
+// RecordShareSubmittedForWorker records a mining.submit attributable to worker.
+func (s *State) RecordShareSubmittedForWorker(worker string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sharesSubmittedProxy++
+	if wt := s.ensureWorkerLocked(worker); wt != nil {
+		wt.sharesSubmittedProxy++
+		wt.lastSeenAt = time.Now().UTC().Unix()
+	}
 }
 
 // RecordShareForwarded records a share forwarded to the upstream pool.
 func (s *State) RecordShareForwarded() {
+	s.RecordShareForwardedForWorker("")
+}
+
+// RecordShareForwardedForWorker records a forwarded share attributable to worker.
+func (s *State) RecordShareForwardedForWorker(worker string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sharesForwarded++
+	if wt := s.ensureWorkerLocked(worker); wt != nil {
+		wt.sharesForwarded++
+	}
 }
 
 // RecordShareDroppedStale records a stale share dropped locally by the proxy.
 func (s *State) RecordShareDroppedStale() {
+	s.RecordShareDroppedStaleForWorker("")
+}
+
+// RecordShareDroppedStaleForWorker records a stale share dropped locally for worker.
+func (s *State) RecordShareDroppedStaleForWorker(worker string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sharesDroppedStale++
+	if wt := s.ensureWorkerLocked(worker); wt != nil {
+		wt.sharesDroppedStale++
+	}
 }
 
 // RecordShareDroppedDuplicate records a duplicate share dropped locally by the proxy.
 func (s *State) RecordShareDroppedDuplicate() {
+	s.RecordShareDroppedDuplicateForWorker("")
+}
+
+// RecordShareDroppedDuplicateForWorker records a duplicate share dropped locally for worker.
+func (s *State) RecordShareDroppedDuplicateForWorker(worker string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sharesDroppedDuplicate++
+	if wt := s.ensureWorkerLocked(worker); wt != nil {
+		wt.sharesDroppedDuplicate++
+	}
 }
 
 // RecordShareAck records the upstream response and RTT for a forwarded share.
 func (s *State) RecordShareAck(accepted bool, rtt time.Duration, shareDiff float64, shareWork *big.Int) {
+	s.RecordShareAckForWorker("", accepted, rtt, shareDiff, shareWork)
+}
+
+// RecordShareAckForWorker records upstream ack and RTT for a forwarded share attributable to worker.
+func (s *State) RecordShareAckForWorker(worker string, accepted bool, rtt time.Duration, shareDiff float64, shareWork *big.Int) {
 	rttMS := float64(rtt.Microseconds()) / 1000.0
-	if rttMS < 0 {
+	if rttMS < 0 || math.IsNaN(rttMS) || math.IsInf(rttMS, 0) {
 		rttMS = 0
 	}
+	nowUTC := time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -510,7 +782,36 @@ func (s *State) RecordShareAck(accepted bool, rtt time.Duration, shareDiff float
 		s.sharesRejectedPool++
 	}
 
-	b := s.ensureMinuteBucketLocked(time.Now().UTC())
+	if wt := s.ensureWorkerLocked(worker); wt != nil {
+		wt.lastSeenAt = nowUTC.Unix()
+		if wt.rttSamples == 0 || rttMS < wt.rttMinMS {
+			wt.rttMinMS = rttMS
+		}
+		if rttMS > wt.rttMaxMS {
+			wt.rttMaxMS = rttMS
+		}
+		wt.rttSamples++
+		wt.rttSumMS += rttMS
+		if len(wt.rttRing) < maxRTTSamples {
+			wt.rttRing = append(wt.rttRing, rttMS)
+		} else {
+			wt.rttRing[wt.rttRingIdx] = rttMS
+			wt.rttRingIdx = (wt.rttRingIdx + 1) % maxRTTSamples
+		}
+		if accepted {
+			wt.sharesAccepted++
+			if shareDiff > 0 && !math.IsNaN(shareDiff) && !math.IsInf(shareDiff, 0) {
+				wt.acceptedDiffSum += shareDiff
+			}
+			if shareWork != nil && shareWork.Sign() > 0 {
+				wt.acceptedWorkSum.Add(wt.acceptedWorkSum, shareWork)
+			}
+		} else {
+			wt.sharesRejectedPool++
+		}
+	}
+
+	b := s.ensureMinuteBucketLocked(nowUTC)
 	b.rttSumMS += rttMS
 	b.rttCount++
 	if accepted && shareWork != nil && shareWork.Sign() > 0 {
@@ -616,9 +917,7 @@ func (s *State) RecordBzMinerSample(sample BzMinerSample) {
 		b.minerHSSum += sample.HashrateHS
 		b.minerHSCount++
 	}
-	if len(sample.GPUModels) > 0 {
-		s.gpuModels = append([]string(nil), sample.GPUModels...)
-	}
+	s.mergeGPUModelsLocked(sample.GPUModels, sample.Devices)
 	swName := strings.TrimSpace(sample.SoftwareName)
 	if swName == "" {
 		swName = "BzMiner"
@@ -651,6 +950,232 @@ func (s *State) RecordBzMinerSample(sample BzMinerSample) {
 		PowerWatts:       round4(sample.PowerWatts),
 		GPUModels:        append([]string(nil), s.gpuModels...),
 	}
+	s.recordRigTelemetryLocked("local", swName, ver, "", sample.HashrateHS, sample.Devices, sample.Timestamp)
+}
+
+// RecordRigSample records per-GPU telemetry for a farm rig attached via --rig <worker_prefix>=<url>.
+func (s *State) RecordRigSample(workerPrefix string, sample BzMinerSample) {
+	prefix := strings.ToLower(strings.TrimSpace(workerPrefix))
+	if prefix == "" {
+		prefix = "local"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mergeGPUModelsLocked(sample.GPUModels, sample.Devices)
+	swName := strings.TrimSpace(sample.SoftwareName)
+	ver := strings.TrimPrefix(strings.TrimSpace(sample.Version), "v")
+	if (s.softwareName == "" || s.softwareName == "unknown") && swName != "" {
+		s.softwareName = swName
+	}
+	if (s.softwareVersion == "" || s.softwareVersion == "unknown") && ver != "" {
+		s.softwareVersion = ver
+	}
+	s.recordRigTelemetryLocked(prefix, swName, ver, "", sample.HashrateHS, sample.Devices, sample.Timestamp)
+}
+
+// RecordAgentHeartbeat ingests a lightweight rig heartbeat pushed to POST /agent/heartbeat.
+func (s *State) RecordAgentHeartbeat(hb AgentHeartbeat) (gpuCount int, matchedWorkers []string) {
+	prefix := strings.ToLower(strings.TrimSpace(hb.WorkerPrefix))
+	if prefix == "" {
+		prefix = strings.ToLower(strings.TrimSpace(hb.Hostname))
+	}
+	if prefix == "" {
+		prefix = "rig"
+	}
+	ts := time.Unix(hb.Timestamp, 0).UTC()
+	if hb.Timestamp <= 0 {
+		ts = time.Now().UTC()
+	}
+
+	devices := make([]GPUDeviceSample, 0, len(hb.Devices))
+	models := make([]string, 0, len(hb.Devices))
+	for i, d := range hb.Devices {
+		idx := d.Index
+		if idx < 0 {
+			idx = i
+		}
+		name, vendor := NormalizeGPUName(firstNonEmpty(d.GPUName, d.RawName))
+		d.Index = idx
+		d.GPUName = name
+		if d.Vendor == "" {
+			d.Vendor = vendor
+		}
+		devices = append(devices, d)
+		models = append(models, name)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.mergeGPUModelsLocked(models, devices)
+	swName := strings.TrimSpace(hb.SoftwareName)
+	ver := strings.TrimPrefix(strings.TrimSpace(hb.SoftwareVersion), "v")
+	binSHA := strings.ToLower(strings.TrimSpace(hb.BinarySHA256))
+	if (s.softwareName == "" || s.softwareName == "unknown") && swName != "" {
+		s.softwareName = swName
+	}
+	if (s.softwareVersion == "" || s.softwareVersion == "unknown") && ver != "" {
+		s.softwareVersion = ver
+	}
+	if s.cfg.Mode == config.ModeRig && s.detectedBinarySHA256 == "" && len(binSHA) == 64 {
+		s.detectedBinarySHA256 = binSHA
+	}
+
+	s.recordRigTelemetryLocked(prefix, swName, ver, binSHA, hb.HashrateHS, devices, ts)
+
+	if hb.WatchdogPollsDelta > 0 {
+		s.watchdogPolls += hb.WatchdogPollsDelta
+	}
+	if hb.BypassDurationDelta > 0 && !math.IsNaN(hb.BypassDurationDelta) && !math.IsInf(hb.BypassDurationDelta, 0) {
+		s.bypassSec += hb.BypassDurationDelta
+	}
+	if len(hb.BypassDestinations) > 0 {
+		s.bypassEvents++
+		perDest := 0.0
+		if hb.BypassDurationDelta > 0 {
+			perDest = hb.BypassDurationDelta
+		}
+		unixTS := ts.Unix()
+		for _, addr := range hb.BypassDestinations {
+			addr = strings.TrimSpace(addr)
+			if addr == "" {
+				continue
+			}
+			dest, ok := s.bypassDests[addr]
+			if !ok {
+				dest = &BypassDestination{
+					RemoteAddr: addr,
+					FirstSeen:  unixTS,
+					LastSeen:   unixTS,
+				}
+				s.bypassDests[addr] = dest
+			}
+			dest.LastSeen = unixTS
+			dest.ObservedSec += perDest
+			dest.Hits++
+		}
+	}
+
+	rigKeys := s.rigKeysLocked()
+	for _, wt := range s.workers {
+		if SelectLongestRigPrefix(wt.name, rigKeys) == prefix {
+			matchedWorkers = append(matchedWorkers, wt.name)
+		}
+	}
+	sort.Strings(matchedWorkers)
+	if rig := s.rigs[prefix]; rig != nil {
+		gpuCount = len(rig.devices)
+	}
+	return gpuCount, matchedWorkers
+}
+
+func (s *State) mergeGPUModelsLocked(models []string, devices []GPUDeviceSample) {
+	seen := make(map[string]struct{}, len(s.gpuModels)+len(models)+len(devices))
+	for _, m := range s.gpuModels {
+		if m != "" {
+			seen[strings.ToLower(m)] = struct{}{}
+		}
+	}
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		canonical, _ := NormalizeGPUName(raw)
+		key := strings.ToLower(canonical)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		s.gpuModels = append(s.gpuModels, canonical)
+	}
+	if len(devices) > 0 {
+		for _, d := range devices {
+			add(firstNonEmpty(d.GPUName, d.RawName))
+		}
+	}
+	for _, m := range models {
+		add(m)
+	}
+}
+
+func (s *State) recordRigTelemetryLocked(rigKey, swName, ver, binSHA string, totalHS float64, devices []GPUDeviceSample, ts time.Time) {
+	if rigKey == "" {
+		rigKey = "local"
+	}
+	rig, ok := s.rigs[rigKey]
+	if !ok {
+		rig = &rigTelemetry{
+			rigID:   rigKey,
+			devices: make(map[int]*gpuAccumulator),
+		}
+		s.rigs[rigKey] = rig
+	}
+	if swName != "" {
+		rig.softwareName = swName
+	}
+	if ver != "" {
+		rig.softwareVersion = ver
+	}
+	if len(binSHA) == 64 {
+		rig.binarySHA256 = binSHA
+	} else if rigKey == "local" {
+		if s.cfg.MinerBinarySHA256 != "" {
+			rig.binarySHA256 = s.cfg.MinerBinarySHA256
+		} else if s.detectedBinarySHA256 != "" {
+			rig.binarySHA256 = s.detectedBinarySHA256
+		}
+	}
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	rig.lastPolledAt = ts.Unix()
+	if totalHS > 0 && !math.IsNaN(totalHS) && !math.IsInf(totalHS, 0) {
+		rig.samples++
+		rig.hashrateSumHS += totalHS
+		rig.latestHashrate = totalHS
+	}
+	for i, d := range devices {
+		idx := d.Index
+		if idx < 0 {
+			idx = i
+		}
+		name, vendor := NormalizeGPUName(firstNonEmpty(d.GPUName, d.RawName))
+		if d.Vendor != "" {
+			vendor = d.Vendor
+		}
+		acc, exists := rig.devices[idx]
+		if !exists {
+			acc = &gpuAccumulator{
+				index:   idx,
+				gpuName: name,
+				vendor:  vendor,
+			}
+			rig.devices[idx] = acc
+		} else {
+			acc.gpuName = name
+			acc.vendor = vendor
+		}
+		acc.samples++
+		if d.ReportedHS > 0 && !math.IsNaN(d.ReportedHS) && !math.IsInf(d.ReportedHS, 0) {
+			acc.reportedSumHS += d.ReportedHS
+			acc.lastHS = d.ReportedHS
+		}
+		if d.PowerW > 0 && !math.IsNaN(d.PowerW) && !math.IsInf(d.PowerW, 0) {
+			acc.powerSamples++
+			acc.powerSumW += d.PowerW
+			acc.lastPowerW = d.PowerW
+		}
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 // RecordBzMinerError records a failed BzMiner poll without discarding prior samples.
@@ -817,17 +1342,37 @@ func (s *State) LiveSnapshot(now time.Time) LiveSnapshot {
 		uptimeSec = 0
 	}
 
+	workers := s.buildWorkersLocked(nowUTC, denom)
+	gpus := s.buildCalibratedGPUsLocked(nowUTC, recon.ProxyVerifiedHS, denom)
+	caps := s.buildCapabilitiesLocked()
+	warnings := s.buildWarningsLocked()
+
+	mode := s.cfg.Mode
+	if mode == "" {
+		mode = config.ModeRig
+	}
+	workerCount := len(workers)
+	if workerCount == 0 && strings.TrimSpace(miner.WorkerName) != "" {
+		workerCount = 1
+	}
+
 	return LiveSnapshot{
 		Status:                 "running",
 		ProxyVersion:           config.Version,
+		SetupMode:              mode,
 		StartedAt:              s.startedAt.Unix(),
 		CapturedAt:             nowUTC.Unix(),
 		UptimeSec:              uptimeSec,
 		ActiveMiningSec:        int64(math.Round(activeSec)),
 		ActiveSessions:         s.activeSessions,
+		WorkerCount:            workerCount,
 		Pool:                   pool,
 		Miner:                  miner,
 		Stratum:                stratumStats,
+		Workers:                workers,
+		GPUs:                   gpus,
+		Capabilities:           caps,
+		Warnings:               warnings,
 		HashrateReconciliation: recon,
 		DevFeeWatchdog:         wd,
 		DevFeeDestinations:     devfeeDests,
@@ -1106,6 +1651,8 @@ func (s *State) buildCoreLocked(activeSec, elapsedSec float64) (PoolInfo, MinerI
 	minerLabel := "miner API not polled"
 	if s.minerAPISamples > 0 {
 		minerLabel = "session API avg (live GPU)"
+	} else if len(s.rigs) > 0 {
+		minerLabel = "attached rig API sum"
 	}
 	poolLabel := "unavailable"
 	if s.poolLatestHS > 0 || s.poolAPISamples > 0 {
@@ -1133,6 +1680,26 @@ func (s *State) buildCoreLocked(activeSec, elapsedSec float64) (PoolInfo, MinerI
 			recon.MinerVsProxyRatio = &ratio
 			recon.MinerInflationPct = &infl
 		}
+	} else if len(s.rigs) > 0 {
+		var sumAvg float64
+		var rigSamples int64
+		for _, rig := range s.rigs {
+			if rig.samples > 0 {
+				sumAvg += rig.hashrateSumHS / float64(rig.samples)
+				rigSamples += rig.samples
+			}
+		}
+		if sumAvg > 0 && rigSamples > 0 {
+			avgMiner := round4(sumAvg)
+			recon.MinerReportedHS = &avgMiner
+			recon.MinerAPISamples = rigSamples
+			if proxyVerifiedHS > 0 {
+				ratio := round4(avgMiner / proxyVerifiedHS)
+				infl := round4(((avgMiner - proxyVerifiedHS) / proxyVerifiedHS) * 100.0)
+				recon.MinerVsProxyRatio = &ratio
+				recon.MinerInflationPct = &infl
+			}
+		}
 	}
 	if s.poolLatestHS > 0 {
 		latestPool := round4(s.poolLatestHS)
@@ -1144,6 +1711,245 @@ func (s *State) buildCoreLocked(activeSec, elapsedSec float64) (PoolInfo, MinerI
 
 	wd := s.buildWatchdogLocked(activeSec, elapsedSec)
 	return pool, miner, stratumStats, recon, wd
+}
+
+func (s *State) rigKeysLocked() []string {
+	keys := make([]string, 0, len(s.rigs))
+	for k := range s.rigs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func (s *State) buildWorkersLocked(_ time.Time, denom float64) []WorkerStats {
+	rigKeys := s.rigKeysLocked()
+	out := make([]WorkerStats, 0, len(s.workers))
+	for _, wt := range s.workers {
+		var rtt RTTStats
+		if wt.rttSamples > 0 {
+			rtt = RTTStats{
+				Samples: wt.rttSamples,
+				Min:     round4(wt.rttMinMS),
+				Avg:     round4(wt.rttSumMS / float64(wt.rttSamples)),
+				Max:     round4(wt.rttMaxMS),
+				P95:     round4(percentile(wt.rttRing, 95)),
+			}
+		}
+		verifiedHS := 0.0
+		if denom > 0 && wt.acceptedWorkSum != nil && wt.acceptedWorkSum.Sign() > 0 {
+			wf, _ := new(big.Float).SetInt(wt.acceptedWorkSum).Float64()
+			if !math.IsNaN(wf) && !math.IsInf(wf, 0) {
+				verifiedHS = round4(wf / denom)
+			}
+		}
+		attached := SelectLongestRigPrefix(wt.name, rigKeys) != "" || (len(s.cfg.RigEndpoints) > 0 && SelectLongestRigPrefix(wt.name, mapKeys(s.cfg.RigEndpoints)) != "")
+		out = append(out, WorkerStats{
+			WorkerName:                wt.name,
+			RemoteIP:                  wt.remoteIP,
+			IsExternalLAN:             wt.isExternalLAN,
+			ActiveSessions:            wt.activeSessions,
+			SessionsTotal:             wt.sessionsTotal,
+			SharesSubmittedToProxy:    wt.sharesSubmittedProxy,
+			SharesForwardedUpstream:   wt.sharesForwarded,
+			SharesAccepted:            wt.sharesAccepted,
+			SharesRejectedByPool:      wt.sharesRejectedPool,
+			SharesDroppedStaleLocal:   wt.sharesDroppedStale,
+			SharesDroppedDuplicateLoc: wt.sharesDroppedDuplicate,
+			AcceptedDiffSum:           round4(wt.acceptedDiffSum),
+			AcceptedWorkSum:           wt.acceptedWorkSum.String(),
+			ProxyVerifiedHS:           verifiedHS,
+			AckRTTMS:                  rtt,
+			LastSeenAt:                wt.lastSeenAt,
+			RigAttached:               attached,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ProxyVerifiedHS != out[j].ProxyVerifiedHS {
+			return out[i].ProxyVerifiedHS > out[j].ProxyVerifiedHS
+		}
+		return out[i].WorkerName < out[j].WorkerName
+	})
+	return out
+}
+
+func (s *State) buildCalibratedGPUsLocked(_ time.Time, totalProxyVerifiedHS, denom float64) []GPUTelemetry {
+	if len(s.rigs) == 0 {
+		return []GPUTelemetry{}
+	}
+	rigKeys := s.rigKeysLocked()
+	// Count non-local rigs so a single attached rig can cleanly bind if worker naming uses default worker.
+	namedRigs := make([]string, 0, len(rigKeys))
+	for _, k := range rigKeys {
+		if k != "local" {
+			namedRigs = append(namedRigs, k)
+		}
+	}
+
+	out := make([]GPUTelemetry, 0)
+	for _, rigKey := range rigKeys {
+		rig := s.rigs[rigKey]
+		if rig == nil || len(rig.devices) == 0 {
+			continue
+		}
+
+		var rigVerifiedHS float64
+		if rigKey == "local" {
+			rigVerifiedHS = totalProxyVerifiedHS
+		} else {
+			matchedWork := new(big.Int)
+			matchCount := 0
+			for _, wt := range s.workers {
+				if SelectLongestRigPrefix(wt.name, namedRigs) == rigKey {
+					if wt.acceptedWorkSum != nil {
+						matchedWork.Add(matchedWork, wt.acceptedWorkSum)
+					}
+					matchCount++
+				}
+			}
+			if matchCount > 0 && denom > 0 && matchedWork.Sign() > 0 {
+				wf, _ := new(big.Float).SetInt(matchedWork).Float64()
+				if !math.IsNaN(wf) && !math.IsInf(wf, 0) {
+					rigVerifiedHS = wf / denom
+				}
+			} else if len(namedRigs) == 1 && len(s.workers) <= 1 && s.cfg.Mode == config.ModeServer {
+				rigVerifiedHS = totalProxyVerifiedHS
+			}
+		}
+
+		// Sort device indices deterministically.
+		idxs := make([]int, 0, len(rig.devices))
+		for idx := range rig.devices {
+			idxs = append(idxs, idx)
+		}
+		sort.Ints(idxs)
+
+		var totalRigReported float64
+		avgReportedByIdx := make(map[int]float64, len(idxs))
+		for _, idx := range idxs {
+			acc := rig.devices[idx]
+			if acc.samples > 0 && acc.reportedSumHS > 0 {
+				avg := acc.reportedSumHS / float64(acc.samples)
+				avgReportedByIdx[idx] = avg
+				totalRigReported += avg
+			}
+		}
+
+		swName := rig.softwareName
+		if swName == "" {
+			swName = s.softwareName
+		}
+		swVer := rig.softwareVersion
+		if swVer == "" {
+			swVer = s.softwareVersion
+		}
+		var shaPtr *string
+		if len(rig.binarySHA256) == 64 {
+			v := rig.binarySHA256
+			shaPtr = &v
+		} else if rigKey == "local" {
+			if s.cfg.MinerBinarySHA256 != "" {
+				v := s.cfg.MinerBinarySHA256
+				shaPtr = &v
+			} else if s.detectedBinarySHA256 != "" {
+				v := s.detectedBinarySHA256
+				shaPtr = &v
+			}
+		}
+
+		for _, idx := range idxs {
+			acc := rig.devices[idx]
+			repHS := avgReportedByIdx[idx]
+			calHS := 0.0
+			if rigVerifiedHS > 0 {
+				if totalRigReported > 0 && repHS > 0 {
+					calHS = rigVerifiedHS * (repHS / totalRigReported)
+				} else if totalRigReported == 0 {
+					calHS = rigVerifiedHS / float64(len(idxs))
+				}
+			}
+			var powerPtr *float64
+			var effPtr *float64
+			if acc.powerSamples > 0 && acc.powerSumW > 0 {
+				pw := round4(acc.powerSumW / float64(acc.powerSamples))
+				powerPtr = &pw
+				if calHS > 0 && pw > 0 {
+					eff := round4((calHS / 1e12) / pw)
+					effPtr = &eff
+				}
+			}
+			out = append(out, GPUTelemetry{
+				RigID:         rigKey,
+				Index:         acc.index,
+				GPUName:       acc.gpuName,
+				Vendor:        acc.vendor,
+				ReportedHS:    round4(repHS),
+				CalibratedHS:  round4(calHS),
+				PowerW:        powerPtr,
+				EfficiencyTHW: effPtr,
+				Samples:       acc.samples,
+				MinerSoftware: swName,
+				MinerVersion:  swVer,
+				BinarySHA256:  shaPtr,
+			})
+		}
+	}
+	return out
+}
+
+func (s *State) buildCapabilitiesLocked() Capabilities {
+	mode := s.cfg.Mode
+	if mode == "" {
+		mode = config.ModeRig
+	}
+	hasAgents := false
+	for k := range s.rigs {
+		if k != "local" {
+			hasAgents = true
+			break
+		}
+	}
+	hasGPUs := len(s.gpuModels) > 0
+	if !hasGPUs {
+		for _, rig := range s.rigs {
+			if len(rig.devices) > 0 {
+				hasGPUs = true
+				break
+			}
+		}
+	}
+	return Capabilities{
+		SetupMode:         mode,
+		LocalMinerAPI:     !s.cfg.DisableBzMiner && strings.TrimSpace(s.cfg.BzMinerURL) != "",
+		DevFeeWatchdog:    !s.cfg.DisableWatchdog || s.watchdogPolls > 0,
+		BinaryAttestation: s.cfg.MinerBinarySHA256 != "" || s.detectedBinarySHA256 != "" || hasAgents,
+		MultiWorker:       mode == config.ModeServer || len(s.workers) > 1,
+		RigAttachments:    len(s.cfg.RigEndpoints) > 0 || hasAgents,
+		GPUTelemetry:      hasGPUs,
+		AgentHeartbeat:    mode == config.ModeServer || hasAgents,
+	}
+}
+
+func (s *State) buildWarningsLocked() []string {
+	if s.cfg.Mode != config.ModeRig || len(s.externalLANIPs) == 0 {
+		return nil
+	}
+	ips := make([]string, 0, len(s.externalLANIPs))
+	for ip := range s.externalLANIPs {
+		ips = append(ips, ip)
+	}
+	sort.Strings(ips)
+	return []string{
+		fmt.Sprintf("External LAN worker(s) connected (%s) while running in --mode rig; use --mode server for multi-rig gateway auditing.", strings.Join(ips, ", ")),
+	}
+}
+
+func mapKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
 }
 
 func (s *State) buildWatchdogLocked(activeSec, elapsedSec float64) WatchdogStats {

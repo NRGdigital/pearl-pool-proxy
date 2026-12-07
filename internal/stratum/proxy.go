@@ -110,6 +110,7 @@ type jobEntry struct {
 
 type pendingSubmit struct {
 	sentAt     time.Time
+	worker     string
 	jobID      string
 	height     int64
 	difficulty float64
@@ -126,6 +127,7 @@ type session struct {
 	upstreamWriteMu sync.Mutex
 
 	stateMu      sync.Mutex
+	workerName   string
 	currentDiff  float64
 	currentWork  *big.Int
 	lastHeight   int64
@@ -135,14 +137,47 @@ type session struct {
 	pending      map[string]pendingSubmit
 }
 
+func (s *session) currentWorker() string {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.workerName
+}
+
+func (s *session) setWorker(worker string) {
+	worker = strings.TrimSpace(worker)
+	if worker == "" {
+		return
+	}
+	s.stateMu.Lock()
+	s.workerName = worker
+	s.stateMu.Unlock()
+	s.proxy.state.BindSessionWorker(s.id, worker)
+}
+
+func remoteHostIP(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(addr.String())
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		return strings.Trim(host, "[]")
+	}
+	return strings.Trim(raw, "[]")
+}
+
 func (p *Proxy) handleSession(ctx context.Context, minerConn net.Conn) {
-	sessionID := p.state.OnSessionStart()
+	remoteIP := remoteHostIP(minerConn.RemoteAddr())
+	sessionID, externalLANWarn := p.state.OnSessionStartRemote(remoteIP)
 	defer func() {
 		_ = minerConn.Close()
-		p.state.OnSessionEnd()
+		p.state.OnSessionEndSession(sessionID)
 	}()
 
 	p.logger.Printf("[stratum] session #%d connected from %s -> dialing %s", sessionID, minerConn.RemoteAddr(), p.cfg.UpstreamURL)
+	if externalLANWarn {
+		p.logger.Printf("[WARN] session #%d external LAN worker (%s) connected while running in --mode rig; use --mode server for multi-rig gateway auditing",
+			sessionID, remoteIP)
+	}
 
 	upstreamConn, err := p.dialUpstream(ctx)
 	if err != nil {
@@ -275,7 +310,7 @@ func (s *session) minerToUpstream() {
 			}
 			if wallet, worker, ok := ExtractAuthorize(msg.Params); ok {
 				if worker != "" {
-					s.proxy.state.RecordWorker(worker)
+					s.setWorker(worker)
 				}
 				if !strings.EqualFold(wallet, s.proxy.cfg.ExpectedWallet) {
 					blocked := s.proxy.cfg.BlockUnauthorizedWallet
@@ -293,8 +328,13 @@ func (s *session) minerToUpstream() {
 			}
 
 		case "mining.submit":
-			s.proxy.state.RecordShareSubmitted()
+			submitWorker := s.currentWorker()
 			if sub, ok := ExtractSubmit(msg.Params); ok {
+				if sub.Worker != "" {
+					s.setWorker(sub.Worker)
+					submitWorker = sub.Worker
+				}
+				s.proxy.state.RecordShareSubmittedForWorker(submitWorker)
 				if sub.Wallet != "" && !strings.EqualFold(sub.Wallet, s.proxy.cfg.ExpectedWallet) {
 					blocked := s.proxy.cfg.BlockUnauthorizedWallet
 					s.proxy.state.RecordWalletSwitch(s.id, "mining.submit", sub.Wallet, sub.Worker, blocked)
@@ -309,29 +349,30 @@ func (s *session) minerToUpstream() {
 					}
 				}
 
-				action, diff, work := s.checkAndTrackSubmit(msg.ID, sub)
+				action, diff, work := s.checkAndTrackSubmit(msg.ID, sub, submitWorker)
 				switch action {
 				case submitDropStale:
-					s.proxy.state.RecordShareDroppedStale()
+					s.proxy.state.RecordShareDroppedStaleForWorker(submitWorker)
 					errFrame := BuildLocalError(msg.ID, 21, "Job not found (stale share dropped locally by pearl-pool-proxy)")
 					if err := s.writeMiner(errFrame); err != nil {
 						return
 					}
 					continue
 				case submitDropDuplicate:
-					s.proxy.state.RecordShareDroppedDuplicate()
+					s.proxy.state.RecordShareDroppedDuplicateForWorker(submitWorker)
 					errFrame := BuildLocalError(msg.ID, 22, "Duplicate share (dropped locally by pearl-pool-proxy)")
 					if err := s.writeMiner(errFrame); err != nil {
 						return
 					}
 					continue
 				case submitForward:
-					s.proxy.state.RecordShareForwarded()
+					s.proxy.state.RecordShareForwardedForWorker(submitWorker)
 					_ = diff
 					_ = work
 				}
 			} else {
-				s.proxy.state.RecordShareForwarded()
+				s.proxy.state.RecordShareSubmittedForWorker(submitWorker)
+				s.proxy.state.RecordShareForwardedForWorker(submitWorker)
 			}
 		}
 
@@ -495,7 +536,7 @@ const (
 	submitDropDuplicate
 )
 
-func (s *session) checkAndTrackSubmit(reqID json.RawMessage, sub SubmitInfo) (submitAction, float64, *big.Int) {
+func (s *session) checkAndTrackSubmit(reqID json.RawMessage, sub SubmitInfo, worker string) (submitAction, float64, *big.Int) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 
@@ -516,6 +557,7 @@ func (s *session) checkAndTrackSubmit(reqID json.RawMessage, sub SubmitInfo) (su
 	if key, ok := IDKey(reqID); ok {
 		s.pending[key] = pendingSubmit{
 			sentAt:     time.Now(),
+			worker:     worker,
 			jobID:      sub.JobID,
 			height:     job.height,
 			difficulty: diff,
@@ -538,7 +580,7 @@ func (s *session) handleUpstreamResponse(idKey string, msg *Message) {
 	}
 	rtt := time.Since(pend.sentAt)
 	accepted := IsAcceptedResponse(msg)
-	s.proxy.state.RecordShareAck(accepted, rtt, pend.difficulty, pend.work)
+	s.proxy.state.RecordShareAckForWorker(pend.worker, accepted, rtt, pend.difficulty, pend.work)
 	if accepted {
 		netDiff := s.proxy.state.NetworkDifficulty()
 		blockHash := extractBlockHashFromResult(msg.Result)

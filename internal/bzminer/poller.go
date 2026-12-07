@@ -16,15 +16,16 @@ import (
 	"github.com/NRGdigital/pearl-pool-proxy/internal/audit"
 )
 
-// Poller periodically queries the BzMiner local HTTP API (/api/snapshot with /status merge & fallback)
-// and optionally an upstream pool HTTP API for 3-way hashrate reconciliation.
+// Poller periodically queries the BzMiner local HTTP API (/api/snapshot with /status merge & fallback),
+// optional --rig worker miner HTTP endpoints, and optionally an upstream pool HTTP API for 3-way reconciliation.
 type Poller struct {
-	baseURL     string
-	poolAPIURLs []string
-	interval    time.Duration
-	client      *http.Client
-	state       *audit.State
-	logger      *log.Logger
+	baseURL      string
+	rigEndpoints map[string]string
+	poolAPIURLs  []string
+	interval     time.Duration
+	client       *http.Client
+	state        *audit.State
+	logger       *log.Logger
 }
 
 // NewPoller creates a BzMiner & optional pool API telemetry poller.
@@ -43,13 +44,27 @@ func NewPoller(baseURL string, poolAPIURLs []string, interval time.Duration, sta
 		}
 	}
 	return &Poller{
-		baseURL:     strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		poolAPIURLs: urls,
-		interval:    interval,
-		client:      &http.Client{Timeout: 4 * time.Second},
-		state:       state,
-		logger:      logger,
+		baseURL:      strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		rigEndpoints: make(map[string]string),
+		poolAPIURLs:  urls,
+		interval:     interval,
+		client:       &http.Client{Timeout: 4 * time.Second},
+		state:        state,
+		logger:       logger,
 	}
+}
+
+// SetRigEndpoints configures repeatable `--rig <worker_prefix>=<url>` miner API endpoints for farm gateway polling.
+func (p *Poller) SetRigEndpoints(endpoints map[string]string) {
+	cp := make(map[string]string, len(endpoints))
+	for k, v := range endpoints {
+		pk := strings.ToLower(strings.TrimSpace(k))
+		pu := strings.TrimRight(strings.TrimSpace(v), "/")
+		if pk != "" && pu != "" {
+			cp[pk] = pu
+		}
+	}
+	p.rigEndpoints = cp
 }
 
 // Run polls until ctx is canceled.
@@ -76,6 +91,13 @@ func (p *Poller) pollAll(ctx context.Context) {
 			p.state.RecordBzMinerSample(sample)
 		}
 	}
+	for prefix, endpoint := range p.rigEndpoints {
+		if sample, err := FetchFromURL(ctx, p.client, endpoint); err == nil {
+			p.state.RecordRigSample(prefix, sample)
+		} else {
+			p.logger.Printf("[bzminer] rig %q poll %s failed: %v", prefix, endpoint, err)
+		}
+	}
 	if len(p.poolAPIURLs) > 0 {
 		if sample, err := p.FetchPoolOnce(ctx); err == nil && sample.HashrateHS > 0 {
 			p.state.RecordPoolAPISample(sample)
@@ -87,16 +109,25 @@ func (p *Poller) pollAll(ctx context.Context) {
 // If /api/snapshot succeeds but omits version, power_watts, average_latency_ms, or GPU models,
 // supplemental fields from /status are merged automatically.
 func (p *Poller) FetchOnce(ctx context.Context) (audit.BzMinerSample, error) {
-	if p.baseURL == "" {
+	return FetchFromURL(ctx, p.client, p.baseURL)
+}
+
+// FetchFromURL fetches and merges /api/snapshot + /status from an arbitrary miner HTTP API base URL.
+func FetchFromURL(ctx context.Context, client *http.Client, baseURL string) (audit.BzMinerSample, error) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
 		return audit.BzMinerSample{}, errors.New("bzminer URL not configured")
 	}
+	if client == nil {
+		client = &http.Client{Timeout: 4 * time.Second}
+	}
 
-	snapEP := p.baseURL + "/api/snapshot"
-	statusEP := p.baseURL + "/status"
+	snapEP := base + "/api/snapshot"
+	statusEP := base + "/status"
 
 	var snapSample audit.BzMinerSample
 	var snapErr error
-	if body, err := p.httpGet(ctx, snapEP); err != nil {
+	if body, err := httpGetURL(ctx, client, snapEP); err != nil {
 		snapErr = fmt.Errorf("%s: %w", snapEP, err)
 	} else if parsed, err := ParsePayload(snapEP, body, time.Now().UTC()); err != nil {
 		snapErr = fmt.Errorf("%s parse: %w", snapEP, err)
@@ -109,13 +140,14 @@ func (p *Poller) FetchOnce(ctx context.Context) (audit.BzMinerSample, error) {
 		snapSample.PowerWatts <= 0 ||
 		snapSample.AverageLatencyMS <= 0 ||
 		len(snapSample.GPUModels) == 0 ||
+		len(snapSample.Devices) == 0 ||
 		snapSample.HashrateHS <= 0
 
 	if !needStatus {
 		return snapSample, nil
 	}
 
-	statusBody, statusErr := p.httpGet(ctx, statusEP)
+	statusBody, statusErr := httpGetURL(ctx, client, statusEP)
 	if statusErr == nil {
 		if statusSample, parseErr := ParsePayload(statusEP, statusBody, time.Now().UTC()); parseErr == nil {
 			if snapErr != nil {
@@ -156,6 +188,28 @@ func mergeSamples(primary, fallback audit.BzMinerSample) audit.BzMinerSample {
 	if len(out.GPUModels) == 0 && len(fallback.GPUModels) > 0 {
 		out.GPUModels = append([]string(nil), fallback.GPUModels...)
 	}
+	if len(out.Devices) == 0 && len(fallback.Devices) > 0 {
+		out.Devices = append([]audit.GPUDeviceSample(nil), fallback.Devices...)
+	} else if len(out.Devices) > 0 && len(fallback.Devices) > 0 {
+		fbByIdx := make(map[int]audit.GPUDeviceSample, len(fallback.Devices))
+		for _, fd := range fallback.Devices {
+			fbByIdx[fd.Index] = fd
+		}
+		for i := range out.Devices {
+			if fd, ok := fbByIdx[out.Devices[i].Index]; ok {
+				if out.Devices[i].PowerW <= 0 && fd.PowerW > 0 {
+					out.Devices[i].PowerW = fd.PowerW
+				}
+				if out.Devices[i].ReportedHS <= 0 && fd.ReportedHS > 0 {
+					out.Devices[i].ReportedHS = fd.ReportedHS
+				}
+				if (out.Devices[i].GPUName == "" || out.Devices[i].GPUName == "Unknown GPU") && fd.GPUName != "" {
+					out.Devices[i].GPUName = fd.GPUName
+					out.Devices[i].Vendor = fd.Vendor
+				}
+			}
+		}
+	}
 	if out.ValidSolutions == 0 && fallback.ValidSolutions > 0 {
 		out.ValidSolutions = fallback.ValidSolutions
 		out.RejectedSols = fallback.RejectedSols
@@ -169,18 +223,23 @@ func mergeSamples(primary, fallback audit.BzMinerSample) audit.BzMinerSample {
 }
 
 // FetchPoolOnce fetches pool telemetry from the configured or auto-discovered pool API endpoints
-// (e.g. GPUpool /api/v1/prl/miners/<addr>), matching the active worker when available and failing gracefully.
+// (e.g. GPUpool /api/v1/prl/miners/<addr>), summing all observed connected workers in server mode.
 func (p *Poller) FetchPoolOnce(ctx context.Context) (audit.PoolAPISample, error) {
 	if len(p.poolAPIURLs) == 0 {
 		return audit.PoolAPISample{}, errors.New("no pool API URL configured")
 	}
 	var lastErr error
-	worker := ""
+	var workers []string
 	if p.state != nil {
-		worker = strings.TrimSpace(p.state.WorkerName())
+		workers = p.state.WorkerNames()
+		if len(workers) == 0 {
+			if w := strings.TrimSpace(p.state.WorkerName()); w != "" {
+				workers = []string{w}
+			}
+		}
 	}
 	for _, endpoint := range p.poolAPIURLs {
-		body, err := p.httpGet(ctx, endpoint)
+		body, err := httpGetURL(ctx, p.client, endpoint)
 		if err != nil {
 			lastErr = err
 			continue
@@ -190,7 +249,7 @@ func (p *Poller) FetchPoolOnce(ctx context.Context) (audit.PoolAPISample, error)
 			lastErr = err
 			continue
 		}
-		hs, winLabel := extractPoolHashrate(raw, worker)
+		hs, winLabel := extractPoolHashrate(raw, workers)
 		if hs > 0 {
 			return audit.PoolAPISample{
 				Timestamp:   time.Now().UTC(),
@@ -219,26 +278,48 @@ func poolWindowLabel(key string) string {
 	}
 }
 
-func extractPoolHashrate(raw map[string]any, worker string) (float64, string) {
+func extractPoolHashrate(raw map[string]any, workers []string) (float64, string) {
 	if raw == nil {
 		return 0, ""
 	}
 	keys := []string{"hashrate5m", "hashrate1h", "hashrate", "hashrate_hs", "poolHashrate", "hashrate24h"}
-	if worker != "" {
-		if arr, ok := raw["workers"].([]any); ok {
+	if len(workers) > 0 {
+		wanted := make(map[string]struct{}, len(workers))
+		for _, w := range workers {
+			if clean := strings.ToLower(strings.TrimSpace(w)); clean != "" {
+				wanted[clean] = struct{}{}
+			}
+		}
+		if arr, ok := raw["workers"].([]any); ok && len(wanted) > 0 {
+			var matchedSum float64
+			var winLabel string
+			seenMatched := make(map[string]struct{})
 			for _, item := range arr {
 				wm, ok := item.(map[string]any)
 				if !ok {
 					continue
 				}
 				name, _ := wm["name"].(string)
-				if strings.EqualFold(strings.TrimSpace(name), worker) {
-					for _, k := range keys {
-						if f, ok := toFloatFlexible(wm[k]); ok && f > 0 {
-							return f, poolWindowLabel(k)
+				cleanName := strings.ToLower(strings.TrimSpace(name))
+				if _, match := wanted[cleanName]; !match {
+					continue
+				}
+				if _, dup := seenMatched[cleanName]; dup {
+					continue
+				}
+				seenMatched[cleanName] = struct{}{}
+				for _, k := range keys {
+					if f, ok := toFloatFlexible(wm[k]); ok && f > 0 {
+						matchedSum += f
+						if winLabel == "" {
+							winLabel = poolWindowLabel(k)
 						}
+						break
 					}
 				}
+			}
+			if matchedSum > 0 {
+				return matchedSum, winLabel
 			}
 		}
 	}
@@ -250,12 +331,12 @@ func extractPoolHashrate(raw map[string]any, worker string) (float64, string) {
 	return 0, ""
 }
 
-func (p *Poller) httpGet(ctx context.Context, url string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func httpGetURL(ctx context.Context, client *http.Client, targetURL string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := p.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -353,22 +434,25 @@ func ParsePayload(endpoint string, data []byte, now time.Time) (audit.BzMinerSam
 		sample.HashrateHS = poolsHashrate
 	}
 
-	// Parse devices[] / gpus[] / cards[] for GPU models, power draw (W), fallback latency, and fallback hashrate.
+	// Parse devices[] / gpus[] / cards[] for GPU models, per-device hashrate/power, fallback latency, and fallback hashrate.
 	var devHashrate float64
 	seenModels := make(map[string]struct{})
 	devList := firstSlice(doc, "devices", "gpus", "cards", "workers")
-	for _, item := range devList {
+	for i, item := range devList {
 		dm, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
-		if name := firstString(dm, "name", "model", "gpu_name", "device_name"); name != "" {
-			if _, dup := seenModels[name]; !dup {
-				seenModels[name] = struct{}{}
-				sample.GPUModels = append(sample.GPUModels, name)
+		rawName := firstString(dm, "name", "model", "gpu_name", "device_name")
+		canonicalName, vendor := audit.NormalizeGPUName(rawName)
+		if rawName != "" {
+			if _, dup := seenModels[rawName]; !dup {
+				seenModels[rawName] = struct{}{}
+				sample.GPUModels = append(sample.GPUModels, rawName)
 			}
 		}
-		if pw := extractPowerWatts(dm); pw > 0 {
+		pw := extractPowerWatts(dm)
+		if pw > 0 {
 			sample.PowerWatts += pw
 		}
 		if sample.AverageLatencyMS <= 0 {
@@ -376,7 +460,22 @@ func ParsePayload(endpoint string, data []byte, now time.Time) (audit.BzMinerSam
 				sample.AverageLatencyMS = lat
 			}
 		}
-		devHashrate += extractHashrateField(firstAny(dm, "hashrate", "hashrate_hs", "hr", "speed"))
+		dHR := extractHashrateField(firstAny(dm, "hashrate", "hashrate_hs", "hr", "speed"))
+		devHashrate += dHR
+		devIdx := i
+		if parsedIdx, ok := firstInt64OK(dm, "id", "index", "gpu_id", "device_id"); ok && parsedIdx >= 0 {
+			devIdx = int(parsedIdx)
+		}
+		if rawName != "" || dHR > 0 || pw > 0 {
+			sample.Devices = append(sample.Devices, audit.GPUDeviceSample{
+				Index:      devIdx,
+				RawName:    rawName,
+				GPUName:    canonicalName,
+				Vendor:     vendor,
+				ReportedHS: dHR,
+				PowerW:     pw,
+			})
+		}
 	}
 
 	// Root/summary-level fallbacks for power, latency, solutions, and hashrate.
@@ -399,6 +498,14 @@ func ParsePayload(endpoint string, data []byte, now time.Time) (audit.BzMinerSam
 			sample.HashrateHS = flat
 		} else if devHashrate > 0 {
 			sample.HashrateHS = devHashrate
+		}
+	}
+	if len(sample.Devices) == 1 {
+		if sample.Devices[0].ReportedHS <= 0 && sample.HashrateHS > 0 {
+			sample.Devices[0].ReportedHS = sample.HashrateHS
+		}
+		if sample.Devices[0].PowerW <= 0 && sample.PowerWatts > 0 {
+			sample.Devices[0].PowerW = sample.PowerWatts
 		}
 	}
 	if sample.ValidSolutions == 0 {

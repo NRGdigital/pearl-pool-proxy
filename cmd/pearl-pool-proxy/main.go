@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/NRGdigital/pearl-pool-proxy/internal/agent"
 	"github.com/NRGdigital/pearl-pool-proxy/internal/audit"
 	"github.com/NRGdigital/pearl-pool-proxy/internal/bzminer"
 	"github.com/NRGdigital/pearl-pool-proxy/internal/config"
@@ -34,6 +35,13 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if cfg.AgentMode {
+		if err := agent.Run(ctx, cfg, logger); err != nil {
+			logger.Fatalf("agent failed: %v", err)
+		}
+		return
+	}
 
 	proxy := stratum.NewProxy(cfg, state, logger)
 	stratumAddr, err := proxy.Start(ctx)
@@ -60,8 +68,9 @@ func main() {
 	if cfg.DisableBzMiner {
 		bzBaseURL = ""
 	}
-	if bzBaseURL != "" || len(poolURLs) > 0 {
+	if bzBaseURL != "" || len(poolURLs) > 0 || len(cfg.RigEndpoints) > 0 {
 		poller := bzminer.NewPoller(bzBaseURL, poolURLs, cfg.BzMinerInterval, state, logger)
+		poller.SetRigEndpoints(cfg.RigEndpoints)
 		go poller.Run(ctx)
 	}
 
@@ -81,11 +90,14 @@ func main() {
 		logger.Fatalf("failed to start local MCP/API server: %v", err)
 	}
 
-	logger.Printf("Pearl Pool Proxy v%s started", config.Version)
+	logger.Printf("Pearl Pool Proxy v%s started (mode=%s)", config.Version, cfg.Mode)
 	logger.Printf("  Stratum listen : %s -> upstream %s (tls=%v)", stratumAddr, cfg.UpstreamURL, cfg.UpstreamTLS)
 	logger.Printf("  Expected wallet: %s (block_unauthorized=%v)", cfg.ExpectedWallet, cfg.BlockUnauthorizedWallet)
-	logger.Printf("  Local MCP/API  : http://%s (/mcp, /audit/live, /health)", apiAddr)
+	logger.Printf("  Local MCP/API  : http://%s (/mcp, /audit/live, /health, /agent/heartbeat)", apiAddr)
 	logger.Printf("  Baseline gates : min_sec=%ds min_shares=%d verified_shares=%d", cfg.MinBaselineSec, cfg.MinBaselineShares, cfg.VerifiedShares)
+	if len(cfg.RigEndpoints) > 0 {
+		logger.Printf("  Attached rigs  : %d endpoint(s) via --rig", len(cfg.RigEndpoints))
+	}
 	if len(poolURLs) > 0 {
 		logger.Printf("  Pool telemetry : %s", poolURLs[0])
 	}

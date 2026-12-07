@@ -421,3 +421,71 @@ func TestPearlNotifyImplicitTipChangeAndCleanAliases(t *testing.T) {
 		t.Fatalf("expected old tip job prl-a to be invalidated locally")
 	}
 }
+
+func TestServerMultiWorkerTrackingAndRigLANWarning(t *testing.T) {
+	mp := startMockPool(t, 5*time.Millisecond, func(c net.Conn, mp *mockPool) {
+		r := bufio.NewReader(c)
+		for {
+			line, err := ReadLineBounded(r, MaxFrameBytes)
+			if err != nil {
+				return
+			}
+			msg, _ := ParseMessage(line)
+			if msg == nil {
+				continue
+			}
+			switch msg.Method {
+			case "mining.authorize":
+				_, _ = fmt.Fprintf(c, `{"id":%s,"result":true,"error":null}`+"\n", msg.ID)
+				_, _ = fmt.Fprintf(c, `{"id":null,"method":"mining.notify","params":{"job_id":"job1","difficulty":128,"height":155000,"clean_jobs":true}}`+"\n")
+			case "mining.submit":
+				_, _ = fmt.Fprintf(c, `{"id":%s,"result":true,"error":null}`+"\n", msg.ID)
+			}
+		}
+	})
+
+	proxyAddr, state, _ := startTestProxy(t, mp.ln.Addr().String(), "--mode", "server")
+	dialAndSubmit := func(worker string) {
+		conn, err := net.DialTimeout("tcp", proxyAddr, 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial %s: %v", worker, err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		r := bufio.NewReader(conn)
+		_, _ = fmt.Fprintf(conn, `{"id":1,"method":"mining.authorize","params":["%s.%s","x"]}`+"\n", config.DefaultWallet, worker)
+		_, _ = ReadLineBounded(r, MaxFrameBytes) // auth ok
+		_, _ = ReadLineBounded(r, MaxFrameBytes) // notify
+		_, _ = fmt.Fprintf(conn, `{"id":2,"method":"mining.submit","params":{"worker":"%s","job_id":"job1","plain_proof":"%s"}}`+"\n", worker, worker)
+		_, _ = ReadLineBounded(r, MaxFrameBytes) // submit ok
+	}
+
+	dialAndSubmit("workerA")
+	dialAndSubmit("workerB")
+
+	snap := state.LiveSnapshot(time.Now().UTC())
+	if snap.SetupMode != config.ModeServer || snap.WorkerCount != 2 || len(snap.Workers) != 2 {
+		t.Fatalf("expected server mode with 2 independent workers, got mode=%s count=%d workers=%+v", snap.SetupMode, snap.WorkerCount, snap.Workers)
+	}
+	byWorker := map[string]audit.WorkerStats{}
+	for _, w := range snap.Workers {
+		byWorker[w.WorkerName] = w
+	}
+	if byWorker["workerA"].SharesAccepted != 1 || byWorker["workerB"].SharesAccepted != 1 {
+		t.Fatalf("expected 1 accepted share per worker, got %+v", byWorker)
+	}
+
+	// Verify external LAN connection warning in rig mode.
+	rigCfg, _ := config.Parse([]string{"--mode", "rig", "--no-watchdog", "--no-bzminer"})
+	rigState := audit.NewState(rigCfg)
+	if _, warn := rigState.OnSessionStartRemote("127.0.0.1:50001"); warn {
+		t.Fatalf("loopback IP must not trigger external LAN warning")
+	}
+	if _, warn := rigState.OnSessionStartRemote("192.168.1.44:50002"); !warn {
+		t.Fatalf("expected non-loopback LAN IP to trigger external LAN warning in rig mode")
+	}
+	rigSnap := rigState.LiveSnapshot(time.Now().UTC())
+	if len(rigSnap.Warnings) == 0 || !strings.Contains(rigSnap.Warnings[0], "192.168.1.44") {
+		t.Fatalf("expected external LAN IP in rig snapshot warnings, got %+v", rigSnap.Warnings)
+	}
+}

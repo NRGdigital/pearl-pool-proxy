@@ -52,17 +52,33 @@ Cross-compile for Linux amd64:
 $env:GOOS="linux"; $env:GOARCH="amd64"; go build -o pearl-pool-proxy ./cmd/pearl-pool-proxy
 ```
 
-### Run With BzMiner (Windows Example)
+### Run With BzMiner (`--mode rig` Home Setup — Windows Example)
 
 1. Start `pearl-pool-proxy.exe`:
 
 ```powershell
 .\pearl-pool-proxy.exe `
-  --listen 0.0.0.0:3333 `
+  --mode rig `
+  --listen 127.0.0.1:3333 `
   --upstream stratum+tcp://prl.gpupool.org:3336 `
   --wallet prl1ppdrg3kh7226w5ttlrnj3jhxhwxl4arewhvgsjxu5d63vahudkneq4phzun `
   --bzminer-url http://127.0.0.1:4014 `
   --miner-bin C:\path\to\bzminer.exe
+```
+
+### Multi-Worker LAN Farm Gateway (`--mode server`) + Optional Rig Telemetry
+
+```sh
+./pearl-pool-proxy --mode server --listen 0.0.0.0:3333 --api-listen 0.0.0.0:3334 \
+  --upstream stratum+tcp://prl.gpupool.org:3336 --wallet <YOUR_PRL_WALLET> \
+  --rig rig01=http://192.168.1.50:4014 --rig rig02=http://192.168.1.51:4014
+```
+
+Or run lightweight `--agent` heartbeats directly on each rig:
+
+```sh
+./pearl-pool-proxy --agent --proxy-url http://192.168.1.10:3334 \
+  --worker-prefix rig01 --bzminer-url http://127.0.0.1:4014 --miner-bin ./bzminer
 ```
 
 *(For TLS upstream pools such as `stratum+ssl://prl.gpupool.org:4445`, pass `--upstream stratum+ssl://prl.gpupool.org:4445`.)*
@@ -88,7 +104,12 @@ Invoke-RestMethod http://127.0.0.1:3334/audit/live
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--listen` | `0.0.0.0:3333` | Local Stratum V1 listen address |
+| `--mode` | auto (`rig` or `server`) | `rig` (loopback, local miner API, OS socket watchdog, binary SHA-256) or `server` (LAN gateway `0.0.0.0`, per-worker tracking, watchdog skipped) |
+| `--rig` | repeatable | Attach remote rig miner API (`<worker_prefix>=http://<rig-ip>:4014`) in `server` mode |
+| `--agent` | `false` | Run lightweight heartbeat agent pushing GPU & watchdog telemetry to `--proxy-url` (`/agent/heartbeat`) |
+| `--proxy-url` | `""` | Server proxy HTTP base URL used by `--agent` |
+| `--worker-prefix` | hostname | Worker prefix attributed by `--agent` |
+| `--listen` | `127.0.0.1:3333` (`rig`) / `0.0.0.0:3333` (`server`) | Local Stratum V1 listen address |
 | `--upstream` | `stratum+tcp://prl.gpupool.org:3336` | Upstream Stratum pool (`stratum+tcp://` or `stratum+ssl://`) |
 | `--upstream-tls-insecure` | `false` | Skip TLS certificate verification on `stratum+ssl://` |
 | `--wallet` | `prl1ppdrg3kh7226w5ttlrnj3jhxhwxl4arewhvgsjxu5d63vahudkneq4phzun` | Expected PRL wallet audited on every `mining.authorize` |

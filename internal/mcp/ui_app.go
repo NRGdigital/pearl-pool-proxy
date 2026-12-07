@@ -128,6 +128,7 @@ const LiveAuditAppHTML = `<!doctype html>
       </div>
     </div>
     <div class="actions">
+      <span class="vbadge ok" id="modeBadge">RIG AUDIT</span>
       <button class="pill rose" id="refreshBtn" type="button">Refresh</button>
       <a class="pill" id="poolLink" target="_blank" rel="noopener noreferrer" href="https://pearl.observer/mining">Pool ↗</a>
       <a class="pill" id="walletLink" target="_blank" rel="noopener noreferrer" href="https://pearl.observer/">Wallet ↗</a>
@@ -212,6 +213,21 @@ const LiveAuditAppHTML = `<!doctype html>
     </div>
     <div class="pearl-list" id="pearlsList"></div>
   </div>
+
+  <div class="card" id="gpuCard" style="display:none">
+    <h2>
+      <span>Share-Calibrated Per-GPU Telemetry</span>
+      <span class="vbadge ok" id="gpuCountBadge">0 GPUs</span>
+    </h2>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr><th>GPU Model</th><th>Rig</th><th>Miner Reported</th><th>Share-Calibrated</th><th>Power</th><th>Efficiency</th></tr>
+        </thead>
+        <tbody id="gpuTableBody"></tbody>
+      </table>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -262,6 +278,12 @@ const LiveAuditAppHTML = `<!doctype html>
     const pool = d.pool || {}, miner = d.miner || {}, st = d.stratum || {}, hr = d.hashrate_reconciliation || {}, wd = d.devfee_watchdog || {}, links = d.links || {};
     const verdict = d.verdict || {}, saved = d.proxy_value_saved || {}, ar = d.auto_report || {};
 
+    const mode = d.setup_mode === "server" ? "server" : "rig";
+    const wCount = Number(d.worker_count || (Array.isArray(d.workers) ? d.workers.length : 0));
+    const modeBadge = document.getElementById("modeBadge");
+    if (modeBadge) {
+      modeBadge.textContent = mode === "server" ? ("SERVER AUDIT · " + wCount + " worker(s)") : "RIG AUDIT";
+    }
     document.getElementById("subtitle").textContent = (pool.host || "pool") + " · " + (miner.software_name || "miner") + " " + (miner.software_version || "") + (d.preview_mode ? " · EARLY PREVIEW" : "");
     if (links.pool_url || links.pool_mining_url) document.getElementById("poolLink").href = links.pool_url || links.pool_mining_url;
     if (links.wallet_url) document.getElementById("walletLink").href = links.wallet_url;
@@ -392,6 +414,22 @@ const LiveAuditAppHTML = `<!doctype html>
     document.getElementById("pearlsList").innerHTML = won.length
       ? won.map((p) => '<a class="pill rose" target="_blank" rel="noopener noreferrer" href="' + esc(p.pearl_url) + '">Pearl #' + esc(p.height) + ' won ↗</a>').join("")
       : '<span class="muted-txt">Pearls won this session: 0</span>';
+
+    const gpus = Array.isArray(d.gpus) ? d.gpus : [];
+    const gpuCard = document.getElementById("gpuCard");
+    if (gpuCard) {
+      if (gpus.length) {
+        gpuCard.style.display = "block";
+        document.getElementById("gpuCountBadge").textContent = gpus.length + (gpus.length === 1 ? " GPU" : " GPUs");
+        document.getElementById("gpuTableBody").innerHTML = gpus.map((g) => {
+          const pw = g.power_w != null && g.power_w > 0 ? (Number(g.power_w).toFixed(1) + " W") : "—";
+          const eff = g.efficiency_th_per_w != null && g.efficiency_th_per_w > 0 ? (Number(g.efficiency_th_per_w).toFixed(3) + " TH/W") : "—";
+          return '<tr><td>' + esc(g.gpu_name) + '</td><td>' + esc(g.rig_id || "local") + '</td><td>' + esc(fmtHS(g.reported_hs)) + '</td><td>' + esc(fmtHS(g.calibrated_hs)) + '</td><td>' + esc(pw) + '</td><td>' + esc(eff) + '</td></tr>';
+        }).join("");
+      } else {
+        gpuCard.style.display = "none";
+      }
+    }
     requestAnimationFrame(notifySize);
   }
 
@@ -428,7 +466,7 @@ const LiveAuditAppHTML = `<!doctype html>
     jsonrpc: "2.0",
     id: 1,
     method: "ui/initialize",
-    params: { appInfo: { name: "pearl-observer-live-audit", version: "1.2.1" }, appCapabilities: {}, protocolVersion: "2026-01-26" }
+    params: { appInfo: { name: "pearl-observer-live-audit", version: "1.3.0" }, appCapabilities: {}, protocolVersion: "2026-01-26" }
   });
 })();
 </script>

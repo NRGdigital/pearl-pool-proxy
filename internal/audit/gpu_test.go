@@ -1,0 +1,125 @@
+package audit
+
+import (
+	"encoding/json"
+	"math"
+	"math/big"
+	"testing"
+	"time"
+
+	"github.com/NRGdigital/pearl-pool-proxy/internal/config"
+)
+
+func TestNormalizeGPUNameAndPrefixMatching(t *testing.T) {
+	cases := []struct {
+		raw    string
+		want   string
+		vendor string
+	}{
+		{"ASUS GeForce RTX(TM) 4090", "NVIDIA GeForce RTX 4090", "NVIDIA"},
+		{"NVIDIA GeForce RTX 5060 Laptop GPU", "NVIDIA GeForce RTX 5060 Laptop GPU", "NVIDIA"},
+		{"Sapphire AMD Radeon AI PRO R9700", "AMD Radeon AI PRO R9700", "AMD"},
+		{"Advanced Micro Devices, Inc. [AMD/ATI] Radeon RX 7900 XTX", "AMD Radeon RX 7900 XTX", "AMD"},
+		{"Intel(R) Arc(TM) B580 Graphics", "Intel Arc B580 Graphics", "Intel"},
+	}
+	for _, tc := range cases {
+		gotName, gotVendor := NormalizeGPUName(tc.raw)
+		if gotName != tc.want || gotVendor != tc.vendor {
+			t.Errorf("NormalizeGPUName(%q) = (%q, %q), want (%q, %q)", tc.raw, gotName, gotVendor, tc.want, tc.vendor)
+		}
+	}
+
+	rigKeys := []string{"rig01", "rig01-bay2"}
+	if got := SelectLongestRigPrefix("rig01-bay2-workerA", rigKeys); got != "rig01-bay2" {
+		t.Fatalf("expected longest rig prefix rig01-bay2, got %q", got)
+	}
+	if got := SelectLongestRigPrefix("rig01.gpu", rigKeys); got != "rig01" {
+		t.Fatalf("expected rig01 prefix, got %q", got)
+	}
+	if got := SelectLongestRigPrefix("rig010", rigKeys); got != "" {
+		t.Fatalf("expected no boundary match for rig010, got %q", got)
+	}
+}
+
+func TestShareCalibratedGPUsAndNoDoubleCounting(t *testing.T) {
+	// Rig mode: miner reports inflated 2x hashrate across 2 unequal GPUs; calibrated_hs must scale back to proxy_verified_hs.
+	cfg, err := config.Parse([]string{"--mode", "rig", "--no-watchdog", "--bzminer-url", "http://127.0.0.1:4014"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	state := NewState(cfg)
+	t0 := state.StartedAt()
+	sID, _ := state.OnSessionStartAtRemote(t0, "127.0.0.1:50000")
+	state.BindSessionWorker(sID, "homeRig")
+	// 1e14 work / 10s = 10 TH/s proxy_verified_hs
+	state.RecordShareAckForWorker("homeRig", true, 25*time.Millisecond, 1000, new(big.Int).SetUint64(100_000_000_000_000))
+	sample := BzMinerSample{
+		Timestamp:    t0.Add(5 * time.Second),
+		SoftwareName: "BzMiner",
+		Version:      "100.82",
+		HashrateHS:   20e12, // inflated 2x vs 10 TH/s proxy verified!
+		PowerWatts:   300,
+		Devices: []GPUDeviceSample{
+			{Index: 0, RawName: "ASUS GeForce RTX 4090", ReportedHS: 15e12, PowerW: 200},
+			{Index: 1, RawName: "MSI GeForce RTX 4070", ReportedHS: 5e12, PowerW: 100},
+		},
+	}
+	// Multiple polls + multiple worker sessions should average without duplicating GPUs.
+	state.RecordBzMinerSample(sample)
+	state.RecordBzMinerSample(sample)
+
+	snap := state.LiveSnapshot(t0.Add(10 * time.Second))
+	if snap.SetupMode != config.ModeRig || len(snap.GPUs) != 2 {
+		t.Fatalf("expected mode=rig and 2 deduplicated GPUs, got mode=%s gpus=%+v", snap.SetupMode, snap.GPUs)
+	}
+	// Total calibrated hashrate = 10 TH/s (GPU0 = 7.5 TH/s @ 200W -> 0.0375 TH/W; GPU1 = 2.5 TH/s @ 100W -> 0.025 TH/W).
+	if math.Abs(snap.GPUs[0].CalibratedHS-7.5e12) > 1e9 || math.Abs(snap.GPUs[1].CalibratedHS-2.5e12) > 1e9 {
+		t.Fatalf("unexpected share calibration: gpu0=%v gpu1=%v", snap.GPUs[0].CalibratedHS, snap.GPUs[1].CalibratedHS)
+	}
+	if snap.GPUs[0].EfficiencyTHW == nil || math.Abs(*snap.GPUs[0].EfficiencyTHW-0.0375) > 0.001 {
+		t.Fatalf("unexpected GPU0 efficiency: %+v", snap.GPUs[0].EfficiencyTHW)
+	}
+
+	// Server mode with multi-worker farm agent heartbeat: no double counting across 2 worker names on the same rig, and no required devfee_watchdog.
+	srvCfg, err := config.Parse([]string{"--mode", "server"})
+	if err != nil {
+		t.Fatalf("Parse server: %v", err)
+	}
+	srvState := NewState(srvCfg)
+	t1 := srvState.StartedAt()
+	sA, _ := srvState.OnSessionStartAtRemote(t1, "192.168.1.50:40001")
+	srvState.BindSessionWorker(sA, "farm01-gpuA")
+	sB, _ := srvState.OnSessionStartAtRemote(t1, "192.168.1.50:40002")
+	srvState.BindSessionWorker(sB, "farm01-gpuB")
+	srvState.RecordShareAckForWorker("farm01-gpuA", true, 30*time.Millisecond, 1000, new(big.Int).SetUint64(60_000_000_000_000))
+	srvState.RecordShareAckForWorker("farm01-gpuB", true, 35*time.Millisecond, 1000, new(big.Int).SetUint64(40_000_000_000_000))
+
+	gpuCount, matched := srvState.RecordAgentHeartbeat(AgentHeartbeat{
+		WorkerPrefix:    "farm01",
+		Timestamp:       t1.Add(5 * time.Second).Unix(),
+		SoftwareName:    "BzMiner",
+		SoftwareVersion: "100.82",
+		BinarySHA256:    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		HashrateHS:      10e12,
+		Devices: []GPUDeviceSample{
+			{Index: 0, GPUName: "AMD Radeon AI PRO R9700", Vendor: "AMD", ReportedHS: 10e12, PowerW: 210},
+		},
+	})
+	if gpuCount != 1 || len(matched) != 2 {
+		t.Fatalf("expected 1 GPU and 2 matched workers, got gpus=%d matched=%v", gpuCount, matched)
+	}
+	rec, err := srvState.BuildReceipt(t1.Add(10 * time.Second))
+	if err != nil {
+		t.Fatalf("BuildReceipt server: %v", err)
+	}
+	if rec.SetupMode != config.ModeServer || rec.WorkerCount != 2 || len(rec.GPUs) != 1 || rec.DevFeeWatchdog != nil {
+		t.Fatalf("unexpected server receipt: mode=%s workers=%d gpus=%d wd=%+v", rec.SetupMode, rec.WorkerCount, len(rec.GPUs), rec.DevFeeWatchdog)
+	}
+	if math.Abs(rec.GPUs[0].CalibratedHS-10e12) > 1e9 {
+		t.Fatalf("expected farm01 calibrated HS = 10 TH/s across both workers without double counting, got %v", rec.GPUs[0].CalibratedHS)
+	}
+	raw, _ := json.Marshal(rec)
+	if _, _, ok, err := VerifyReceiptSHA256(raw); err != nil || !ok {
+		t.Fatalf("server receipt canonical SHA-256 verify failed: ok=%v err=%v", ok, err)
+	}
+}

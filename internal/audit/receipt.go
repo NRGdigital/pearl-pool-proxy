@@ -28,16 +28,21 @@ type Receipt struct {
 	ReceiptID              string                 `json:"receipt_id"`
 	ReceiptSHA256          string                 `json:"receipt_sha256"`
 	ProxyVersion           string                 `json:"proxy_version"`
+	SetupMode              string                 `json:"setup_mode,omitempty"`
 	StartedAt              int64                  `json:"started_at"`
 	CapturedAt             int64                  `json:"captured_at"`
 	DurationSec            int64                  `json:"duration_sec"`
 	ActiveMiningSec        int64                  `json:"active_mining_sec"`
+	WorkerCount            int                    `json:"worker_count,omitempty"`
 	Pool                   PoolInfo               `json:"pool"`
 	Miner                  MinerInfo              `json:"miner"`
 	Stratum                StratumStats           `json:"stratum"`
 	HashrateReconciliation HashrateReconciliation `json:"hashrate_reconciliation"`
-	DevFeeWatchdog         WatchdogStats          `json:"devfee_watchdog"`
+	DevFeeWatchdog         *WatchdogStats         `json:"devfee_watchdog,omitempty"`
 	DevFeeDestinations     []DevFeeDestination    `json:"devfee_destinations"`
+	Workers                []WorkerStats          `json:"workers,omitempty"`
+	GPUs                   []GPUTelemetry         `json:"gpus,omitempty"`
+	Capabilities           *Capabilities          `json:"capabilities,omitempty"`
 }
 
 // BuildReceipt snapshots current State into a signed pearl.audit.v1 Receipt.
@@ -53,6 +58,22 @@ func (s *State) BuildReceipt(now time.Time) (*Receipt, error) {
 	pool, miner, stratumStats, recon, wd, devfeeDests := s.buildCoreWithDevFeeLocked(activeSec, denom)
 	// Strip transient operational LastError from canonical signed receipt.
 	wd.LastError = ""
+	workers := s.buildWorkersLocked(nowUTC, denom)
+	gpus := s.buildCalibratedGPUsLocked(nowUTC, recon.ProxyVerifiedHS, denom)
+	caps := s.buildCapabilitiesLocked()
+	mode := s.cfg.Mode
+	if mode == "" {
+		mode = config.ModeRig
+	}
+	workerCount := len(workers)
+	if workerCount == 0 && strings.TrimSpace(miner.WorkerName) != "" {
+		workerCount = 1
+	}
+	var wdPtr *WatchdogStats
+	if mode == config.ModeRig || wd.PollsTotal > 0 || wd.BypassEventsCount > 0 {
+		wdCopy := wd
+		wdPtr = &wdCopy
+	}
 	startedUnix := s.startedAt.Unix()
 	s.mu.RUnlock()
 
@@ -64,16 +85,21 @@ func (s *State) BuildReceipt(now time.Time) (*Receipt, error) {
 		SchemaVersion:          SchemaVersion,
 		ReceiptID:              id,
 		ProxyVersion:           config.Version,
+		SetupMode:              mode,
 		StartedAt:              startedUnix,
 		CapturedAt:             nowUTC.Unix(),
 		DurationSec:            durationSec,
 		ActiveMiningSec:        int64(math.Round(activeSec)),
+		WorkerCount:            workerCount,
 		Pool:                   pool,
 		Miner:                  miner,
 		Stratum:                stratumStats,
 		HashrateReconciliation: recon,
-		DevFeeWatchdog:         wd,
+		DevFeeWatchdog:         wdPtr,
 		DevFeeDestinations:     devfeeDests,
+		Workers:                workers,
+		GPUs:                   gpus,
+		Capabilities:           &caps,
 	}
 	digest, err := ComputeReceiptSHA256(r)
 	if err != nil {

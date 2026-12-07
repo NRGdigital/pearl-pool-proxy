@@ -214,4 +214,19 @@ func TestMCPEndpointsAndTools(t *testing.T) {
 	if badJSON.Code != http.StatusBadRequest || !strings.Contains(badJSON.Body.String(), `-32700`) {
 		t.Fatalf("expected 400/-32700 for malformed JSON, got %d %s", badJSON.Code, badJSON.Body.String())
 	}
+
+	// 11. POST /agent/heartbeat ingests GPU devices cleanly and surfaces them in /health & /audit/live
+	hbBody := `{"worker_prefix":"rig01","software_name":"BzMiner","software_version":"100.82","hashrate_hs":55000000000000,"devices":[{"index":0,"gpu_name":"NVIDIA GeForce RTX 5060 Laptop GPU","vendor":"NVIDIA","reported_hs":55000000000000,"power_w":72.4}]}`
+	hbReq := httptest.NewRequest(http.MethodPost, "/agent/heartbeat", strings.NewReader(hbBody))
+	hbReq.Header.Set("Content-Type", "application/json")
+	hbRec := httptest.NewRecorder()
+	h.ServeHTTP(hbRec, hbReq)
+	if hbRec.Code != http.StatusOK || !strings.Contains(hbRec.Body.String(), `"gpu_count":1`) {
+		t.Fatalf("POST /agent/heartbeat failed: %d %s", hbRec.Code, hbRec.Body.String())
+	}
+	healthAfter := httptest.NewRecorder()
+	h.ServeHTTP(healthAfter, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if !strings.Contains(healthAfter.Body.String(), `"setup_mode"`) || !strings.Contains(healthAfter.Body.String(), `NVIDIA GeForce RTX 5060 Laptop GPU`) {
+		t.Fatalf("expected setup_mode and GPU telemetry in /health, got %s", healthAfter.Body.String())
+	}
 }

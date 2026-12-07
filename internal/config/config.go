@@ -16,8 +16,14 @@ import (
 )
 
 const (
-	Version                  = "1.2.2"
+	Version                  = "1.3.0"
+	ModeRig                  = "rig"
+	ModeServer               = "server"
 	DefaultListen            = "0.0.0.0:3333"
+	DefaultRigListen         = "127.0.0.1:3333"
+	DefaultRigAPIListen      = "127.0.0.1:3334"
+	DefaultServerListen      = "0.0.0.0:3333"
+	DefaultServerAPIListen   = "0.0.0.0:3334"
 	DefaultUpstream          = "stratum+tcp://prl.gpupool.org:3336"
 	DefaultWallet            = "prl1ppdrg3kh7226w5ttlrnj3jhxhwxl4arewhvgsjxu5d63vahudkneq4phzun"
 	DefaultAPIListen         = "127.0.0.1:3334"
@@ -32,8 +38,49 @@ const (
 	DefaultReportInterval    = time.Hour
 )
 
+// rigEndpointsFlag implements flag.Value for repeatable --rig <worker_prefix>=<http-url> flags.
+type rigEndpointsFlag map[string]string
+
+func (r *rigEndpointsFlag) String() string {
+	if r == nil || len(*r) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(*r))
+	for k, v := range *r {
+		parts = append(parts, k+"="+v)
+	}
+	return strings.Join(parts, ",")
+}
+
+func (r *rigEndpointsFlag) Set(val string) error {
+	idx := strings.IndexByte(val, '=')
+	if idx <= 0 {
+		return fmt.Errorf("expected <worker_prefix>=<url>, got %q", val)
+	}
+	prefix := strings.ToLower(strings.TrimSpace(val[:idx]))
+	rawURL := strings.TrimSpace(val[idx+1:])
+	if prefix == "" {
+		return fmt.Errorf("empty worker prefix in --rig %q", val)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid miner API URL in --rig %q", val)
+	}
+	if *r == nil {
+		*r = make(map[string]string)
+	}
+	(*r)[prefix] = strings.TrimRight(rawURL, "/")
+	return nil
+}
+
 // Config holds runtime settings for pearl-pool-proxy.
 type Config struct {
+	Mode                    string
+	ModeExplicit            bool
+	AgentMode               bool
+	ProxyURL                string
+	WorkerPrefix            string
+	RigEndpoints            map[string]string
 	ListenAddr              string
 	ListenPort              int
 	UpstreamURL             string
@@ -76,8 +123,16 @@ type Config struct {
 // Parse parses CLI flags into a validated Config.
 func Parse(args []string) (*Config, error) {
 	fs := flag.NewFlagSet("pearl-pool-proxy", flag.ContinueOnError)
-	cfg := &Config{}
+	cfg := &Config{
+		RigEndpoints: make(map[string]string),
+	}
+	rigFlag := rigEndpointsFlag(cfg.RigEndpoints)
 
+	fs.StringVar(&cfg.Mode, "mode", "", "Setup mode: rig (local miner API, binary SHA-256, OS socket watchdog) or server (LAN multi-worker farm gateway). Auto-detected when omitted.")
+	fs.Var(&rigFlag, "rig", "Repeatable farm rig miner API attachment: <worker_prefix>=http://<rig-ip>:4014")
+	fs.BoolVar(&cfg.AgentMode, "agent", false, "Run in lightweight rig agent mode pushing local miner/GPU heartbeats to a server proxy (/agent/heartbeat)")
+	fs.StringVar(&cfg.ProxyURL, "proxy-url", "", "Server proxy HTTP base URL for --agent heartbeats (e.g. http://192.168.1.10:3334)")
+	fs.StringVar(&cfg.WorkerPrefix, "worker-prefix", "", "Worker name prefix reported by --agent (defaults to local hostname)")
 	fs.StringVar(&cfg.ListenAddr, "listen", DefaultListen, "Local Stratum V1 listen address (host:port)")
 	fs.StringVar(&cfg.UpstreamURL, "upstream", DefaultUpstream, "Upstream Stratum V1 URL (stratum+tcp://, stratum+ssl://, or host:port)")
 	fs.BoolVar(&cfg.UpstreamTLSInsecure, "upstream-tls-insecure", false, "Skip TLS certificate verification for upstream stratum+ssl:// connections")
@@ -114,51 +169,159 @@ func Parse(args []string) (*Config, error) {
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+	cfg.RigEndpoints = map[string]string(rigFlag)
 	cfg.DisableAutoReport = !autoReport || noReport
 	if cfg.ShowVersion {
 		return cfg, nil
 	}
 
+	if err := cfg.resolveModeAndDefaults(setFlags); err != nil {
+		return nil, err
+	}
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
 }
 
+func (c *Config) resolveModeAndDefaults(setFlags map[string]bool) error {
+	if c.AgentMode {
+		c.Mode = ModeRig
+		c.ProxyURL = strings.TrimRight(strings.TrimSpace(c.ProxyURL), "/")
+		if c.ProxyURL == "" {
+			return errors.New("--proxy-url is required in --agent mode")
+		}
+		pu, err := url.Parse(c.ProxyURL)
+		if err != nil || (pu.Scheme != "http" && pu.Scheme != "https") || pu.Host == "" {
+			return fmt.Errorf("invalid --proxy-url %q", c.ProxyURL)
+		}
+		prefix := strings.TrimSpace(c.WorkerPrefix)
+		if prefix == "" {
+			if hn, err := os.Hostname(); err == nil {
+				prefix = strings.TrimSpace(hn)
+			}
+		}
+		if prefix == "" {
+			prefix = "rig"
+		}
+		c.WorkerPrefix = strings.ToLower(prefix)
+		if !setFlags["api-listen"] {
+			c.APIListenAddr = DefaultRigAPIListen
+		}
+		if !setFlags["listen"] {
+			c.ListenAddr = DefaultRigListen
+		}
+		return nil
+	}
+
+	rawMode := strings.ToLower(strings.TrimSpace(c.Mode))
+	if setFlags["mode"] && rawMode != "" {
+		if rawMode != ModeRig && rawMode != ModeServer {
+			return fmt.Errorf("invalid --mode %q: expected %q or %q", c.Mode, ModeRig, ModeServer)
+		}
+		c.Mode = rawMode
+		c.ModeExplicit = true
+	} else {
+		switch {
+		case len(c.RigEndpoints) > 0:
+			c.Mode = ModeServer
+		case setFlags["listen"] && IsNonLoopbackAddr(c.ListenAddr):
+			c.Mode = ModeServer
+		case setFlags["bzminer-url"] || setFlags["miner-bin"]:
+			c.Mode = ModeRig
+		default:
+			c.Mode = ModeServer
+		}
+	}
+
+	if c.Mode == ModeRig {
+		if !setFlags["listen"] {
+			c.ListenAddr = DefaultRigListen
+		}
+		if !setFlags["api-listen"] {
+			c.APIListenAddr = DefaultRigAPIListen
+		}
+	} else {
+		if !setFlags["listen"] {
+			c.ListenAddr = DefaultServerListen
+		}
+		if !setFlags["api-listen"] {
+			c.APIListenAddr = DefaultServerAPIListen
+		}
+		if !setFlags["bzminer-url"] {
+			c.DisableBzMiner = true
+			c.BzMinerURL = ""
+		}
+		if !setFlags["no-watchdog"] {
+			c.DisableWatchdog = true
+		}
+	}
+	return nil
+}
+
+// IsLoopbackHost reports whether host refers to a local loopback interface.
+func IsLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// IsNonLoopbackAddr reports whether a host:port listen or remote address binds/comes from a non-loopback host.
+func IsNonLoopbackAddr(addr string) bool {
+	h, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		h = strings.TrimSpace(addr)
+	}
+	h = strings.Trim(h, "[]")
+	if h == "" || h == "0.0.0.0" || h == "::" || h == "*" {
+		return true
+	}
+	return !IsLoopbackHost(h)
+}
+
 func (c *Config) validate() error {
-	_, lp, err := net.SplitHostPort(c.ListenAddr)
-	if err != nil {
-		return fmt.Errorf("invalid --listen %q: %w", c.ListenAddr, err)
-	}
-	listenPort, err := strconv.Atoi(lp)
-	if err != nil || listenPort < 0 || listenPort > 65535 {
-		return fmt.Errorf("invalid --listen port %q", lp)
-	}
-	c.ListenPort = listenPort
+	if !c.AgentMode {
+		_, lp, err := net.SplitHostPort(c.ListenAddr)
+		if err != nil {
+			return fmt.Errorf("invalid --listen %q: %w", c.ListenAddr, err)
+		}
+		listenPort, err := strconv.Atoi(lp)
+		if err != nil || listenPort < 0 || listenPort > 65535 {
+			return fmt.Errorf("invalid --listen port %q", lp)
+		}
+		c.ListenPort = listenPort
 
-	_, ap, err := net.SplitHostPort(c.APIListenAddr)
-	if err != nil {
-		return fmt.Errorf("invalid --api-listen %q: %w", c.APIListenAddr, err)
-	}
-	apiPort, err := strconv.Atoi(ap)
-	if err != nil || apiPort < 0 || apiPort > 65535 {
-		return fmt.Errorf("invalid --api-listen port %q", ap)
-	}
-	c.APIPort = apiPort
+		_, ap, err := net.SplitHostPort(c.APIListenAddr)
+		if err != nil {
+			return fmt.Errorf("invalid --api-listen %q: %w", c.APIListenAddr, err)
+		}
+		apiPort, err := strconv.Atoi(ap)
+		if err != nil || apiPort < 0 || apiPort > 65535 {
+			return fmt.Errorf("invalid --api-listen port %q", ap)
+		}
+		c.APIPort = apiPort
 
-	host, port, useTLS, normalizedURL, err := ParseUpstreamURL(c.UpstreamURL)
-	if err != nil {
-		return fmt.Errorf("invalid --upstream %q: %w", c.UpstreamURL, err)
-	}
-	c.UpstreamHost = host
-	c.UpstreamPort = port
-	c.UpstreamAddress = net.JoinHostPort(host, strconv.Itoa(port))
-	c.UpstreamTLS = useTLS
-	c.UpstreamURL = normalizedURL
+		host, port, useTLS, normalizedURL, err := ParseUpstreamURL(c.UpstreamURL)
+		if err != nil {
+			return fmt.Errorf("invalid --upstream %q: %w", c.UpstreamURL, err)
+		}
+		c.UpstreamHost = host
+		c.UpstreamPort = port
+		c.UpstreamAddress = net.JoinHostPort(host, strconv.Itoa(port))
+		c.UpstreamTLS = useTLS
+		c.UpstreamURL = normalizedURL
 
-	c.ExpectedWallet = strings.TrimSpace(c.ExpectedWallet)
-	if c.ExpectedWallet == "" {
-		return errors.New("--wallet cannot be empty")
+		c.ExpectedWallet = strings.TrimSpace(c.ExpectedWallet)
+		if c.ExpectedWallet == "" {
+			return errors.New("--wallet cannot be empty")
+		}
 	}
 
 	if c.BzMinerURL != "" {
@@ -266,12 +429,74 @@ func FileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// PoolSlug normalizes a pool host or display name into PEARL.observer's /pool/<id> & /mining?pool=<slug> convention.
+// PoolSlug normalizes a Stratum hostname or pool display name into PEARL.observer's
+// canonical /pool/<id> & /mining?pool=<slug> convention.
 func PoolSlug(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
-	s = strings.TrimPrefix(s, "prlpool.")
-	s = strings.TrimPrefix(s, "prl.")
-	for _, suffix := range []string{".org", ".com", ".net", ".io", ".network"} {
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		s = s[idx+3:]
+	}
+	if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	} else if idx := strings.LastIndex(s, ":"); idx > 0 && strings.IndexFunc(s[idx+1:], func(r rune) bool { return r < '0' || r > '9' }) == -1 {
+		s = s[:idx]
+	}
+
+	switch {
+	case strings.Contains(s, "gpupool") && strings.Contains(s, "solo"):
+		return "gpupool-solo"
+	case strings.Contains(s, "gpupool"):
+		return "gpupool"
+	case strings.Contains(s, "peryn"):
+		return "peryn"
+	case strings.Contains(s, "kryptex"):
+		return "kryptex"
+	case strings.Contains(s, "herominers"):
+		return "herominers"
+	case strings.Contains(s, "luckypool"):
+		return "luckypool"
+	case strings.Contains(s, "pearlhash"):
+		return "pearlhash"
+	case strings.Contains(s, "pearlfortune"), strings.Contains(s, "pearl-fortune"), strings.Contains(s, "pearl fortune"):
+		return "pearl-fortune"
+	case strings.Contains(s, "f2pool"):
+		return "f2pool"
+	case strings.Contains(s, "jetskipool"):
+		return "jetskipool"
+	case strings.Contains(s, "skypool"):
+		return "skypool"
+	case strings.Contains(s, "alphapool"):
+		return "alphapool"
+	case strings.Contains(s, "rabidmining"), strings.Contains(s, "rabidpool"), strings.Contains(s, "rabid-mining"), strings.Contains(s, "rabid mining"):
+		return "rabid-mining"
+	case strings.Contains(s, "grandpool"), strings.Contains(s, "grand-pool"), strings.Contains(s, "grand pool"):
+		return "grand-pool"
+	case strings.Contains(s, "2miners"):
+		return "2miners"
+	}
+
+	prefixes := []string{
+		"us.", "eu.", "asia.", "na.", "sa.", "au.", "de.", "sg.", "hk.", "jp.",
+		"ca.", "uk.", "fr.", "fi.", "ru.", "stratum.", "pool.", "prl.", "prlpool.",
+		"pearl.", "mine.", "mining.",
+	}
+	for i := 0; i < 3; i++ {
+		trimmed := false
+		for _, pfx := range prefixes {
+			if strings.HasPrefix(s, pfx) {
+				s = strings.TrimPrefix(s, pfx)
+				trimmed = true
+				break
+			}
+		}
+		if !trimmed {
+			break
+		}
+	}
+	for _, suffix := range []string{".org", ".com", ".net", ".io", ".ai", ".xyz", ".tech", ".network"} {
 		s = strings.TrimSuffix(s, suffix)
 	}
 	var b strings.Builder

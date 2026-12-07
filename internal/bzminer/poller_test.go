@@ -167,4 +167,52 @@ func TestPollerSnapshotPrimaryAndStatusFallback(t *testing.T) {
 			t.Fatalf("expected pool_reported_hs=30T and pool_window_label=5m rolling in snapshot, got %+v", snap.HashrateReconciliation)
 		}
 	})
+
+	t.Run("multi_worker_server_pool_summing_and_per_device_extraction", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/snapshot":
+				_, _ = w.Write([]byte(`{
+					"bzminer_version": "100.82",
+					"pools": [{"algo": "pearl", "hashrate": 100000000000000.0}],
+					"devices": [
+						{"id": 0, "name": "ASUS GeForce RTX 4090", "power": 300, "hashrate": 60000000000000.0},
+						{"id": 1, "name": "Sapphire AMD Radeon AI PRO R9700", "power": 210, "hashrate": 40000000000000.0}
+					]
+				}`))
+			case "/pool":
+				_, _ = w.Write([]byte(`{
+					"hashrate5m": 150000000000000.0,
+					"workers": [
+						{"name": "rig01", "hashrate5m": 60000000000000.0},
+						{"name": "rig02", "hashrate5m": 40000000000000.0},
+						{"name": "unrelated", "hashrate5m": 50000000000000.0}
+					]
+				}`))
+			}
+		}))
+		defer srv.Close()
+
+		sample, err := FetchFromURL(context.Background(), nil, srv.URL)
+		if err != nil {
+			t.Fatalf("FetchFromURL: %v", err)
+		}
+		if len(sample.Devices) != 2 || sample.Devices[0].GPUName != "NVIDIA GeForce RTX 4090" || sample.Devices[1].Vendor != "AMD" {
+			t.Fatalf("unexpected per-device extraction: %+v", sample.Devices)
+		}
+
+		cfg, _ := config.Parse([]string{"--mode", "server"})
+		state := audit.NewState(cfg)
+		state.BindSessionWorker(state.OnSessionStart(), "rig01")
+		state.BindSessionWorker(state.OnSessionStart(), "rig02")
+		p := NewPoller("", []string{srv.URL + "/pool"}, time.Second, state, nil)
+		poolSample, err := p.FetchPoolOnce(context.Background())
+		if err != nil {
+			t.Fatalf("FetchPoolOnce server: %v", err)
+		}
+		if poolSample.HashrateHS != 100000000000000.0 {
+			t.Fatalf("expected sum(rig01+rig02)=100T, got %v", poolSample.HashrateHS)
+		}
+	})
 }
