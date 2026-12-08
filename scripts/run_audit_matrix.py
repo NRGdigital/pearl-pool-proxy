@@ -511,7 +511,11 @@ def build_miner_args(
 
 
 def fetch_local_json(url: str, timeout: float = 4.0) -> dict[str, Any]:
-    req = urllib.request.Request(url, method="GET")
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"User-Agent": "Pearl-Pool-Proxy/1.3.1"},
+    )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
