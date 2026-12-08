@@ -362,7 +362,11 @@ type workerTracker struct {
 type gpuAccumulator struct {
 	index         int
 	gpuName       string
+	rawDeviceName string
 	vendor        string
+	vramBytes     int64
+	pciBusID      string
+	pciDeviceID   string
 	samples       int64
 	reportedSumHS float64
 	lastHS        float64
@@ -994,10 +998,14 @@ func (s *State) RecordAgentHeartbeat(hb AgentHeartbeat) (gpuCount int, matchedWo
 		if idx < 0 {
 			idx = i
 		}
-		name, vendor := NormalizeGPUName(firstNonEmpty(d.GPUName, d.RawName))
+		rawOrig := firstNonEmpty(d.RawDeviceName, d.RawName, d.GPUName)
+		name, vendor, _ := NormalizeGPUModel(firstNonEmpty(d.GPUName, rawOrig), d.VRAMBytes, d.PCIDeviceID)
 		d.Index = idx
+		if rawOrig != "" {
+			d.RawDeviceName = rawOrig
+		}
 		d.GPUName = name
-		if d.Vendor == "" {
+		if d.Vendor == "" || d.Vendor == "Other" {
 			d.Vendor = vendor
 		}
 		devices = append(devices, d)
@@ -1076,12 +1084,12 @@ func (s *State) mergeGPUModelsLocked(models []string, devices []GPUDeviceSample)
 			seen[strings.ToLower(m)] = struct{}{}
 		}
 	}
-	add := func(raw string) {
+	add := func(raw string, vramBytes int64, pciDev string) {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
 			return
 		}
-		canonical, _ := NormalizeGPUName(raw)
+		canonical, _, _ := NormalizeGPUModel(raw, vramBytes, pciDev)
 		key := strings.ToLower(canonical)
 		if _, dup := seen[key]; dup {
 			return
@@ -1091,11 +1099,11 @@ func (s *State) mergeGPUModelsLocked(models []string, devices []GPUDeviceSample)
 	}
 	if len(devices) > 0 {
 		for _, d := range devices {
-			add(firstNonEmpty(d.GPUName, d.RawName))
+			add(firstNonEmpty(d.GPUName, d.RawDeviceName, d.RawName), d.VRAMBytes, d.PCIDeviceID)
 		}
 	}
 	for _, m := range models {
-		add(m)
+		add(m, 0, "")
 	}
 }
 
@@ -1140,22 +1148,36 @@ func (s *State) recordRigTelemetryLocked(rigKey, swName, ver, binSHA string, tot
 		if idx < 0 {
 			idx = i
 		}
-		name, vendor := NormalizeGPUName(firstNonEmpty(d.GPUName, d.RawName))
-		if d.Vendor != "" {
-			vendor = d.Vendor
-		}
+		rawOrig := firstNonEmpty(d.RawDeviceName, d.RawName, d.GPUName)
 		acc, exists := rig.devices[idx]
 		if !exists {
 			acc = &gpuAccumulator{
-				index:   idx,
-				gpuName: name,
-				vendor:  vendor,
+				index: idx,
 			}
 			rig.devices[idx] = acc
-		} else {
-			acc.gpuName = name
-			acc.vendor = vendor
 		}
+		if rawOrig != "" && (acc.rawDeviceName == "" || IsRawGPUTarget(rawOrig)) {
+			acc.rawDeviceName = rawOrig
+		}
+		if d.VRAMBytes > 0 {
+			acc.vramBytes = d.VRAMBytes
+		}
+		if bus := strings.TrimSpace(d.PCIBusID); bus != "" {
+			acc.pciBusID = bus
+		}
+		if devID := strings.TrimSpace(d.PCIDeviceID); devID != "" {
+			acc.pciDeviceID = devID
+		}
+		normSource := firstNonEmpty(d.GPUName, acc.rawDeviceName, rawOrig)
+		if IsRawGPUTarget(acc.rawDeviceName) && (acc.vramBytes > 0 || acc.pciDeviceID != "") {
+			normSource = acc.rawDeviceName
+		}
+		name, vendor, _ := NormalizeGPUModel(normSource, acc.vramBytes, acc.pciDeviceID)
+		if d.Vendor != "" && d.Vendor != "Other" {
+			vendor = d.Vendor
+		}
+		acc.gpuName = name
+		acc.vendor = vendor
 		acc.samples++
 		if d.ReportedHS > 0 && !math.IsNaN(d.ReportedHS) && !math.IsInf(d.ReportedHS, 0) {
 			acc.reportedSumHS += d.ReportedHS
@@ -1882,7 +1904,11 @@ func (s *State) buildCalibratedGPUsLocked(_ time.Time, totalProxyVerifiedHS, den
 				RigID:         rigKey,
 				Index:         acc.index,
 				GPUName:       acc.gpuName,
+				RawDeviceName: acc.rawDeviceName,
 				Vendor:        acc.vendor,
+				VRAMBytes:     acc.vramBytes,
+				PCIBusID:      acc.pciBusID,
+				PCIDeviceID:   acc.pciDeviceID,
 				ReportedHS:    round4(repHS),
 				CalibratedHS:  round4(calHS),
 				PowerW:        powerPtr,

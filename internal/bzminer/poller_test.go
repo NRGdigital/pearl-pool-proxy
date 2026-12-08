@@ -215,4 +215,88 @@ func TestPollerSnapshotPrimaryAndStatusFallback(t *testing.T) {
 			t.Fatalf("expected sum(rig01+rig02)=100T, got %v", poolSample.HashrateHS)
 		}
 	})
+
+	t.Run("amd_gfx1201_vram_pci_enrichment_and_srbminer_fallback", func(t *testing.T) {
+		bzSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/snapshot":
+				_, _ = w.Write([]byte(`{
+					"bzminer_version": "100.82",
+					"pools": [{"algo": "pearl", "hashrate": 121000000000000.0, "average_latency": 44.0}],
+					"devices": [{"id": 0, "name": "gfx1201", "power": 208.0, "hashrate": 121000000000000.0}]
+				}`))
+			case "/status":
+				_, _ = w.Write([]byte(`{
+					"bzminer_version": "100.82",
+					"devices": [{
+						"id": 0,
+						"name": "gfx1201",
+						"total_memory": 34359738368,
+						"pci_bus_id": "0000:03:00.0",
+						"pci_vendor_id": "1002",
+						"pci_device_id": "0x7550"
+					}]
+				}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer bzSrv.Close()
+
+		bzSample, err := FetchFromURL(context.Background(), nil, bzSrv.URL)
+		if err != nil {
+			t.Fatalf("FetchFromURL bzminer gfx1201: %v", err)
+		}
+		if len(bzSample.Devices) != 1 {
+			t.Fatalf("expected 1 device, got %+v", bzSample.Devices)
+		}
+		dev := bzSample.Devices[0]
+		if dev.RawDeviceName != "gfx1201" || dev.GPUName != "AMD Radeon AI PRO R9700 32GB" || dev.Vendor != "AMD" {
+			t.Fatalf("unexpected gfx1201 normalization: %+v", dev)
+		}
+		if dev.VRAMBytes != 34359738368 || dev.PCIBusID != "0000:03:00.0" || dev.PCIDeviceID != "1002:7550" {
+			t.Fatalf("unexpected VRAM/PCI extraction: %+v", dev)
+		}
+
+		srbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/api" {
+				_, _ = w.Write([]byte(`{
+					"miner_version": "2.7.5",
+					"algorithms": [{
+						"name": "pearl",
+						"hashrate": {"gpu": {"gpu0": 88000000000000.0, "total": 88000000000000.0}, "1min": 88000000000000.0},
+						"shares": {"accepted": 30, "rejected": 0, "stale": 0}
+					}],
+					"gpu_devices": [{
+						"id": 0,
+						"bus_id": 3,
+						"device": "gfx1201",
+						"device_id": "0x7550",
+						"memory": 16384,
+						"gpu_power": 220
+					}]
+				}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srbSrv.Close()
+
+		srbSample, err := FetchFromURL(context.Background(), nil, srbSrv.URL)
+		if err != nil {
+			t.Fatalf("FetchFromURL srbminer fallback: %v", err)
+		}
+		if srbSample.SoftwareName != "SRBMiner-MULTI" || srbSample.ValidSolutions != 30 || len(srbSample.Devices) != 1 {
+			t.Fatalf("unexpected SRBMiner sample: %+v", srbSample)
+		}
+		srbDev := srbSample.Devices[0]
+		if srbDev.RawDeviceName != "gfx1201" || srbDev.GPUName != "AMD Radeon RX 9070 XT / 9070 16GB" || srbDev.Vendor != "AMD" {
+			t.Fatalf("unexpected SRBMiner GPU normalization: %+v", srbDev)
+		}
+		if srbDev.VRAMBytes != 17179869184 || srbDev.PCIBusID != "0000:03:00.0" {
+			t.Fatalf("expected 16GiB & 0000:03:00.0, got %+v", srbDev)
+		}
+	})
 }

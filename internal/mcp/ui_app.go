@@ -424,7 +424,10 @@ const LiveAuditAppHTML = `<!doctype html>
         document.getElementById("gpuTableBody").innerHTML = gpus.map((g) => {
           const pw = g.power_w != null && g.power_w > 0 ? (Number(g.power_w).toFixed(1) + " W") : "—";
           const eff = g.efficiency_th_per_w != null && g.efficiency_th_per_w > 0 ? (Number(g.efficiency_th_per_w).toFixed(3) + " TH/W") : "—";
-          return '<tr><td>' + esc(g.gpu_name) + '</td><td>' + esc(g.rig_id || "local") + '</td><td>' + esc(fmtHS(g.reported_hs)) + '</td><td>' + esc(fmtHS(g.calibrated_hs)) + '</td><td>' + esc(pw) + '</td><td>' + esc(eff) + '</td></tr>';
+          const rawBadge = g.raw_device_name && g.raw_device_name !== g.gpu_name && /^(?:gfx[0-9a-f]+|(?:0x)?[0-9a-f]{4}:[0-9a-f]{4}|0x[0-9a-f]{4})$/i.test(String(g.raw_device_name))
+            ? ' <code style="font-size:10px;opacity:0.75">' + esc(g.raw_device_name) + '</code>'
+            : "";
+          return '<tr><td>' + esc(g.gpu_name) + rawBadge + '</td><td>' + esc(g.rig_id || "local") + '</td><td>' + esc(fmtHS(g.reported_hs)) + '</td><td>' + esc(fmtHS(g.calibrated_hs)) + '</td><td>' + esc(pw) + '</td><td>' + esc(eff) + '</td></tr>';
         }).join("");
       } else {
         gpuCard.style.display = "none";

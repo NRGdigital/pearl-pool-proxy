@@ -123,3 +123,84 @@ func TestShareCalibratedGPUsAndNoDoubleCounting(t *testing.T) {
 		t.Fatalf("server receipt canonical SHA-256 verify failed: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestNormalizeGPUModelROCmAndPCIMapping(t *testing.T) {
+	const gib32 = int64(32) * 1024 * 1024 * 1024
+	const gib16 = int64(16) * 1024 * 1024 * 1024
+
+	cases := []struct {
+		raw       string
+		vram      int64
+		pci       string
+		wantName  string
+		wantVend  string
+		wantRawID string
+	}{
+		{"gfx1201", gib32, "1002:7550", "AMD Radeon AI PRO R9700 32GB", "AMD", "gfx1201"},
+		{"gfx1201", gib16, "1002:7550", "AMD Radeon RX 9070 XT / 9070 16GB", "AMD", "gfx1201"},
+		{"gfx1201", 0, "", "AMD Radeon AI PRO R9700 / RX 9070 Series (Navi 48)", "AMD", "gfx1201"},
+		{"gfx1200", 0, "", "AMD Radeon RX 9060 Series (Navi 44)", "AMD", "gfx1200"},
+		{"gfx1100", 0, "", "AMD Radeon RX 7900 Series / PRO W7900 (Navi 31)", "AMD", "gfx1100"},
+		{"gfx1101", 0, "", "AMD Radeon RX 7800 / 7700 XT (Navi 32)", "AMD", "gfx1101"},
+		{"gfx1102", 0, "", "AMD Radeon RX 7600 Series (Navi 33)", "AMD", "gfx1102"},
+		{"gfx1030", 0, "", "AMD Radeon RX 6900 / 6800 Series (Navi 21)", "AMD", "gfx1030"},
+		{"gfx1031", 0, "", "AMD Radeon RX 6700 Series (Navi 22)", "AMD", "gfx1031"},
+		{"gfx1032", 0, "", "AMD Radeon RX 6600 Series (Navi 23)", "AMD", "gfx1032"},
+		{"gfx942", 0, "", "AMD Instinct MI300X / MI300A", "AMD", "gfx942"},
+		{"gfx90a", 0, "", "AMD Instinct MI250X / MI210", "AMD", "gfx90a"},
+		{"1002:7550", gib32, "", "AMD Radeon AI PRO R9700 32GB", "AMD", "1002:7550"},
+	}
+	for _, tc := range cases {
+		gotName, gotVendor, gotRaw := NormalizeGPUModel(tc.raw, tc.vram, tc.pci)
+		if gotName != tc.wantName || gotVendor != tc.wantVend || gotRaw != tc.wantRawID {
+			t.Errorf("NormalizeGPUModel(%q, %d, %q) = (%q, %q, %q), want (%q, %q, %q)",
+				tc.raw, tc.vram, tc.pci, gotName, gotVendor, gotRaw, tc.wantName, tc.wantVend, tc.wantRawID)
+		}
+	}
+
+	// Verify receipt preserves untouched raw_device_name + optional VRAM/PCI metadata and canonical SHA-256 verifies.
+	cfg, err := config.Parse([]string{"--mode", "rig", "--no-watchdog", "--bzminer-url", "http://127.0.0.1:4014"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	state := NewState(cfg)
+	t0 := state.StartedAt()
+	sid, _ := state.OnSessionStartAtRemote(t0, "127.0.0.1:50001")
+	state.BindSessionWorker(sid, "rig-amd")
+	state.RecordShareAckForWorker("rig-amd", true, 20*time.Millisecond, 1000, new(big.Int).SetUint64(120_000_000_000_000))
+	state.RecordBzMinerSample(BzMinerSample{
+		Timestamp:    t0.Add(5 * time.Second),
+		SoftwareName: "BzMiner",
+		Version:      "100.82",
+		HashrateHS:   120e12,
+		PowerWatts:   210,
+		Devices: []GPUDeviceSample{
+			{
+				Index:         0,
+				RawName:       "gfx1201",
+				RawDeviceName: "gfx1201",
+				GPUName:       "AMD Radeon AI PRO R9700 32GB",
+				Vendor:        "AMD",
+				VRAMBytes:     gib32,
+				PCIBusID:      "0000:03:00.0",
+				PCIDeviceID:   "1002:7550",
+				ReportedHS:    120e12,
+				PowerW:        210,
+			},
+		},
+	})
+	rec, err := state.BuildReceipt(t0.Add(10 * time.Second))
+	if err != nil {
+		t.Fatalf("BuildReceipt: %v", err)
+	}
+	if len(rec.GPUs) != 1 || rec.GPUs[0].RawDeviceName != "gfx1201" || rec.GPUs[0].VRAMBytes != gib32 || rec.GPUs[0].PCIBusID != "0000:03:00.0" || rec.GPUs[0].PCIDeviceID != "1002:7550" {
+		t.Fatalf("expected raw_device_name and metadata preserved, got %+v", rec.GPUs)
+	}
+	if rec.GPUs[0].GPUName != "AMD Radeon AI PRO R9700 32GB" || rec.GPUs[0].Vendor != "AMD" {
+		t.Fatalf("expected normalized R9700 name & AMD vendor, got %+v", rec.GPUs[0])
+	}
+	raw, _ := json.Marshal(rec)
+	if _, _, ok, err := VerifyReceiptSHA256(raw); err != nil || !ok {
+		t.Fatalf("receipt SHA-256 verification failed: ok=%v err=%v", ok, err)
+	}
+}
