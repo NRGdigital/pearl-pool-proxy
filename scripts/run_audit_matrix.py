@@ -254,7 +254,7 @@ class WaveDef:
 WAVES: list[WaveDef] = [
     WaveDef(1, "herominers",    {"nrog": "onezero-1.8.7", "r9700-1": "bz-100.82",   "r9700-2": "srb-3.8.9"}),
     WaveDef(2, "pearl-fortune", {"nrog": "peak-2.22.4",   "r9700-1": "srb-3.8.9",   "r9700-2": "dyno-0.1.13"}),
-    WaveDef(3, "luckypool",     {"nrog": "six-0.1.6",     "r9700-1": "dyno-0.1.13", "r9700-2": "bz-100.82"}),
+    WaveDef(3, "luckypool",     {"nrog": "forge-2.1.4",   "r9700-1": "dyno-0.1.13", "r9700-2": "bz-100.82"}),
     WaveDef(4, "f2pool",        {"nrog": "tw-3.6.0",      "r9700-1": "bz-100.82",   "r9700-2": "srb-3.8.9"}),
     WaveDef(5, "herominers",    {"nrog": "forge-2.1.4",   "r9700-1": "srb-3.9.3",   "r9700-2": "dyno-0.1.13"}),
     WaveDef(6, "pearl-fortune", {"nrog": "bz-100.93",     "r9700-1": "bz-100.93",   "r9700-2": "srb-3.9.3"}),
@@ -573,7 +573,9 @@ def stop_nrog_audit(procs: list[subprocess.Popen[Any]]) -> None:
     # Clean up any stray audit processes or child workers (e.g. bzminer --bz-worker-process)
     ps_cmd = (
         "Get-CimInstance Win32_Process | Where-Object { "
-        "$_.ExecutablePath -like '*pearl-audit*' -or ($_.CommandLine -like '*pearl-audit*' -and $_.Name -match 'pearl-pool-proxy|miner|forge|dyno|peak|onezero|srb') "
+        "$_.ExecutablePath -like '*pearl-audit*' -or "
+        "$_.CommandLine -like '*pearl-audit*' -or "
+        "($_.Name -eq 'bzminer.exe' -and $_.CommandLine -like '*127.0.0.1:3333*') "
         "} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
     )
     subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, timeout=15)
