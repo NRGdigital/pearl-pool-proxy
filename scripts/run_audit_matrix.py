@@ -260,7 +260,46 @@ WAVES: list[WaveDef] = [
     WaveDef(6, "pearl-fortune", {"nrog": "bz-100.93",     "r9700-1": "bz-100.93",   "r9700-2": "srb-3.9.3"}),
     WaveDef(7, "luckypool",     {"nrog": "srb-3.9.3",     "r9700-1": "srb-3.9.3",   "r9700-2": "bz-100.93"}),
     WaveDef(8, "f2pool",        {"nrog": "dyno-0.1.13",   "r9700-1": "bz-100.93",   "r9700-2": "srb-3.9.3"}),
+    WaveDef(9, "herominers",    {"nrog": "bz-100.93",     "r9700-1": "bz-100.93",   "r9700-2": "srb-3.9.3"}),
 ]
+
+
+def check_pool_payout_status(pool_slug: str) -> tuple[bool, str]:
+    """Returns (threshold_or_payout_reached, status_note) for the target pool."""
+    try:
+        if pool_slug == "luckypool":
+            data = fetch_local_json(f"https://pearl.luckypool.io/api/stats_address?address={PEARL_WALLET}", timeout=8.0)
+            st = data.get("stats", {})
+            paid = int(st.get("paid") or 0)
+            unlocked = int(st.get("unlocked") or 0)
+            locked = int(st.get("locked") or 0)
+            thresh = int(st.get("paymentThreshold") or 100_000_000)
+            bal = unlocked + locked
+            done = paid > 0 or unlocked >= thresh or bal >= thresh
+            return done, f"luckypool paid={paid/1e8:.4f} unlocked={unlocked/1e8:.4f} locked={locked/1e8:.4f} thresh={thresh/1e8:.2f} PRL"
+        if pool_slug == "herominers":
+            data = fetch_local_json(f"https://pearl.herominers.com/api/stats_address?address={PEARL_WALLET}", timeout=8.0)
+            st = data.get("stats", {})
+            paid = int(st.get("paid_today") or 0) + int(st.get("paid_7d") or 0)
+            bal = int(st.get("balance") or 0)
+            thresh = int(st.get("minPayoutEffective") or 100_000_000)
+            done = paid > 0 or bal >= thresh
+            return done, f"herominers paid={paid/1e8:.4f} bal={bal/1e8:.4f} thresh={thresh/1e8:.2f} PRL"
+        if pool_slug == "pearl-fortune":
+            data = fetch_local_json(f"https://pearlfortune.org/api/v1/miners/{PEARL_WALLET}", timeout=8.0)
+            d = data.get("data", {})
+            bal = int((d.get("balance") or {}).get("balance_atomic") or 0)
+            credits_total = int((d.get("credits") or {}).get("total") or 0)
+            thresh = 100_000_000
+            done = credits_total > 0 or bal >= thresh
+            return done, f"pearl-fortune bal={bal/1e8:.4f} credits={credits_total} target={thresh/1e8:.2f} PRL"
+        if pool_slug == "f2pool":
+            addr = fetch_local_json(f"https://api.pearl.observer/api/address/{PEARL_WALLET}?page=0", timeout=8.0)
+            rec = float(addr.get("received") or 0)
+            return False, f"f2pool (account={F2POOL_ACCOUNT}, onchain_received={rec:.4f} PRL)"
+    except Exception as exc:
+        return False, f"{pool_slug} poll error: {exc}"
+    return False, pool_slug
 
 
 def utc_now() -> str:
@@ -826,7 +865,14 @@ def run_smoke_test(smoke_seconds: int, skip_missing_windows: bool, smoke_filter:
     return 1 if failures else 0
 
 
-def run_matrix(start_wave: int, wave_minutes: int, audit_minutes: int, skip_missing_windows: bool) -> int:
+def run_matrix(
+    start_wave: int,
+    wave_minutes: int,
+    audit_minutes: int,
+    skip_missing_windows: bool,
+    wait_for_payout: bool = False,
+    max_hold_minutes: int = 540,
+) -> int:
     NROG_LOGS.mkdir(parents=True, exist_ok=True)
     NROG_RECEIPTS.mkdir(parents=True, exist_ok=True)
     progress_path = NROG_LOGS / "matrix_progress.jsonl"
@@ -879,10 +925,20 @@ def run_matrix(start_wave: int, wave_minutes: int, audit_minutes: int, skip_miss
 
             wave_start = time.time()
             wave_end = wave_start + wave_minutes * 60.0
+            max_end = wave_start + max(wave_minutes, max_hold_minutes) * 60.0
+            is_last_wave_for_pool = w.wave == max(ww.wave for ww in WAVES if ww.pool_slug == w.pool_slug)
             fallback_done = False
 
-            while time.time() < wave_end:
-                sleep_for = min(300.0, max(1.0, wave_end - time.time()))
+            while True:
+                now_ts = time.time()
+                if now_ts >= wave_end:
+                    if not (wait_for_payout and is_last_wave_for_pool):
+                        break
+                    reached, note = check_pool_payout_status(pool.slug)
+                    print(f"  [payout-hold] {note} reached={reached}", flush=True)
+                    if reached or now_ts >= max_end:
+                        break
+                sleep_for = 300.0 if now_ts >= wave_end else min(300.0, max(1.0, wave_end - now_ts))
                 time.sleep(sleep_for)
                 elapsed_min = (time.time() - wave_start) / 60.0
 
@@ -979,6 +1035,8 @@ def main() -> int:
     ap.add_argument("--smoke-seconds", type=int, default=45, help="Seconds per smoke-test pairing (default: 45)")
     ap.add_argument("--smoke-filter", type=str, default="", help="Only run smoke-test tags/miners/pools matching substring")
     ap.add_argument("--skip-missing-windows", action="store_true", help="Skip Windows miners missing on disk")
+    ap.add_argument("--wait-for-payout", action="store_true", help="On each pool's last wave, keep mining until payout threshold is reached")
+    ap.add_argument("--max-hold-minutes", type=int, default=540, help="Max minutes to hold a pool's last wave waiting for payout (default: 540)")
     args = ap.parse_args()
 
     if args.status:
@@ -987,7 +1045,14 @@ def main() -> int:
         return cmd_rollback()
     if args.smoke_test:
         return run_smoke_test(args.smoke_seconds, args.skip_missing_windows, args.smoke_filter)
-    return run_matrix(args.start_wave, args.wave_minutes, args.audit_minutes, args.skip_missing_windows)
+    return run_matrix(
+        args.start_wave,
+        args.wave_minutes,
+        args.audit_minutes,
+        args.skip_missing_windows,
+        args.wait_for_payout,
+        args.max_hold_minutes,
+    )
 
 
 if __name__ == "__main__":
