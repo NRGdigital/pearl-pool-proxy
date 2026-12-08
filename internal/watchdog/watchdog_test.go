@@ -171,3 +171,28 @@ func TestNativeOSProcessPathResolverOnCurrentProcess(t *testing.T) {
 		t.Fatalf("failed to SHA-256 hash resolved executable %q: sha=%q err=%v", p, sha, err)
 	}
 }
+
+func TestInferMinerFromPathAllMiners(t *testing.T) {
+	cases := []struct {
+		exePath  string
+		procName string
+		wantName string
+		wantVer  string
+	}{
+		{`C:\miners\bzminer_v100.93_windows\bzminer.exe`, "bzminer.exe", "BzMiner", "100.93"},
+		{`C:\miners\SRBMiner-Multi-3-9-3\SRBMiner-MULTI.exe`, "SRBMiner-MULTI.exe", "SRBMiner-MULTI", "3.9.3"},
+		{`C:\miners\dynohash-0.1.13\dynohash.exe`, "dynohash.exe", "DynoHash", "0.1.13"},
+		{`C:\miners\tw-pearl-miner-3.6.0\pearl-gpu-miner.exe`, "pearl-gpu-miner.exe", "tw-pearl-miner", "3.6.0"},
+		{`C:\miners\six-pearl-miner-0.1.6\six-pearl-miner.exe`, "six-pearl-miner.exe", "six-pearl-miner", "0.1.6"},
+		{`C:\miners\onezerominer-1.8.7\onezerominer.exe`, "onezerominer.exe", "OneZeroMiner", "1.8.7"},
+		{`C:\miners\peakminer-2.22.3\peakminer.exe`, "peakminer.exe", "PeakMiner", "2.22.3"},
+		{`C:\miners\ForgeMiner-2.1.4\forge.exe`, "forge.exe", "ForgeMiner", "2.1.4"},
+	}
+	for _, tc := range cases {
+		gotName, gotVer := InferMinerFromPath(tc.exePath, tc.procName)
+		if gotName != tc.wantName || gotVer != tc.wantVer {
+			t.Fatalf("InferMinerFromPath(%q): got (%q, %q), want (%q, %q)",
+				tc.exePath, gotName, gotVer, tc.wantName, tc.wantVer)
+		}
+	}
+}

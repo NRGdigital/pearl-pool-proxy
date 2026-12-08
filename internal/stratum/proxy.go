@@ -312,11 +312,12 @@ func (s *session) minerToUpstream() {
 				if worker != "" {
 					s.setWorker(worker)
 				}
-				if !strings.EqualFold(wallet, s.proxy.cfg.ExpectedWallet) {
+				expectedAuth := s.proxy.cfg.ExpectedAuthIdentity()
+				if !strings.EqualFold(PrimaryWallet(wallet), expectedAuth) {
 					blocked := s.proxy.cfg.BlockUnauthorizedWallet
 					s.proxy.state.RecordWalletSwitch(s.id, "mining.authorize", wallet, worker, blocked)
 					s.proxy.logger.Printf("[ALERT] session #%d unauthorized wallet in mining.authorize: observed=%s expected=%s blocked=%v",
-						s.id, wallet, s.proxy.cfg.ExpectedWallet, blocked)
+						s.id, wallet, expectedAuth, blocked)
 					if blocked {
 						errFrame := BuildLocalError(msg.ID, 24, "Unauthorized wallet blocked by pearl-pool-proxy")
 						if err := s.writeMiner(errFrame); err != nil {
@@ -335,11 +336,12 @@ func (s *session) minerToUpstream() {
 					submitWorker = sub.Worker
 				}
 				s.proxy.state.RecordShareSubmittedForWorker(submitWorker)
-				if sub.Wallet != "" && !strings.EqualFold(sub.Wallet, s.proxy.cfg.ExpectedWallet) {
+				expectedAuth := s.proxy.cfg.ExpectedAuthIdentity()
+				if sub.Wallet != "" && !strings.EqualFold(PrimaryWallet(sub.Wallet), expectedAuth) {
 					blocked := s.proxy.cfg.BlockUnauthorizedWallet
 					s.proxy.state.RecordWalletSwitch(s.id, "mining.submit", sub.Wallet, sub.Worker, blocked)
 					s.proxy.logger.Printf("[ALERT] session #%d unauthorized wallet in mining.submit: observed=%s expected=%s blocked=%v",
-						s.id, sub.Wallet, s.proxy.cfg.ExpectedWallet, blocked)
+						s.id, sub.Wallet, expectedAuth, blocked)
 					if blocked {
 						errFrame := BuildLocalError(msg.ID, 24, "Unauthorized wallet submit blocked by pearl-pool-proxy")
 						if err := s.writeMiner(errFrame); err != nil {

@@ -210,29 +210,42 @@ func (w *Watchdog) maybeAttestRunningBinary(ctx context.Context, recs []SocketRe
 	}
 }
 
-var pathVersionRe = regexp.MustCompile(`(?i)(?:bzminer|srbminer|lpminer|rigel|lolminer|t-rex)[-_ ]*v?(\d+\.\d+(?:\.\d+)?)`)
+var pathVersionRe = regexp.MustCompile(`(?i)(?:bzminer|srbminer(?:-multi)?|dynohash|tw-pearl-miner|pearl-gpu-miner|six-pearl-miner|onezerominer|peakminer|forgeminer|forge|lpminer|rigel|lolminer|t-rex)[-_ ]*v?(\d+[.-]\d+(?:[.-]\d+)?)`)
 
 // InferMinerFromPath derives a fallback software name and version hint from the executable path/name
 // (e.g. "...\bzminer_v100.82_windows\bzminer.exe" -> "BzMiner", "100.82").
 func InferMinerFromPath(exePath, procName string) (name, version string) {
 	lower := strings.ToLower(exePath + " " + procName)
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(exePath), filepath.Ext(exePath)))
 	switch {
 	case strings.Contains(lower, "bzminer"):
 		name = "BzMiner"
 	case strings.Contains(lower, "srbminer"):
 		name = "SRBMiner-MULTI"
+	case strings.Contains(lower, "dynohash"):
+		name = "DynoHash"
+	case strings.Contains(lower, "tw-pearl-miner"), strings.Contains(lower, "pearl-gpu-miner"):
+		name = "tw-pearl-miner"
+	case strings.Contains(lower, "six-pearl-miner"):
+		name = "six-pearl-miner"
+	case strings.Contains(lower, "onezerominer"):
+		name = "OneZeroMiner"
+	case strings.Contains(lower, "peakminer"):
+		name = "PeakMiner"
+	case strings.Contains(lower, "forgeminer"), base == "forge":
+		name = "ForgeMiner"
 	case strings.Contains(lower, "lpminer"):
 		name = "lpminer"
 	case strings.Contains(lower, "rigel"):
 		name = "Rigel"
 	default:
-		base := strings.TrimSuffix(filepath.Base(exePath), filepath.Ext(exePath))
-		if base != "" && base != "." {
-			name = base
+		rawBase := strings.TrimSuffix(filepath.Base(exePath), filepath.Ext(exePath))
+		if rawBase != "" && rawBase != "." {
+			name = rawBase
 		}
 	}
 	if m := pathVersionRe.FindStringSubmatch(exePath); len(m) == 2 {
-		version = m[1]
+		version = strings.ReplaceAll(m[1], "-", ".")
 	}
 	return name, version
 }

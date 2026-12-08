@@ -466,7 +466,7 @@ const LiveAuditAppHTML = `<!doctype html>
     jsonrpc: "2.0",
     id: 1,
     method: "ui/initialize",
-    params: { appInfo: { name: "pearl-observer-live-audit", version: "1.3.0" }, appCapabilities: {}, protocolVersion: "2026-01-26" }
+    params: { appInfo: { name: "pearl-observer-live-audit", version: "1.3.1" }, appCapabilities: {}, protocolVersion: "2026-01-26" }
   });
 })();
 </script>

@@ -489,3 +489,83 @@ func TestServerMultiWorkerTrackingAndRigLANWarning(t *testing.T) {
 		t.Fatalf("expected external LAN IP in rig snapshot warnings, got %+v", rigSnap.Warnings)
 	}
 }
+
+func TestMergeMiningAndAuthUserWalletValidation(t *testing.T) {
+	mp := startMockPool(t, 0, func(c net.Conn, mp *mockPool) {
+		r := bufio.NewReader(c)
+		for {
+			line, err := ReadLineBounded(r, MaxFrameBytes)
+			if err != nil {
+				return
+			}
+			msg, _ := ParseMessage(line)
+			if msg == nil {
+				continue
+			}
+			switch msg.Method {
+			case "mining.authorize":
+				mp.recordAuth(string(msg.Params))
+				_, _ = fmt.Fprintf(c, `{"id":%s,"result":true,"error":null}`+"\n", msg.ID)
+				_, _ = fmt.Fprintf(c, `{"id":null,"method":"mining.notify","params":{"job_id":"job1","difficulty":64,"height":155100,"clean_jobs":true}}`+"\n")
+			case "mining.submit":
+				_, _ = fmt.Fprintf(c, `{"id":%s,"result":true,"error":null}`+"\n", msg.ID)
+			}
+		}
+	})
+
+	cases := []struct {
+		name      string
+		extraArgs []string
+		login     string
+		wantAlert bool
+	}{
+		{
+			name:      "luckypool_plus_nock",
+			login:     config.DefaultWallet + "+AkVyF1BWSbtEEKSRQfWvQbkh42K4GZiWmKNoXadrQYeeZVGNwafpfJ1.r9700_1",
+			wantAlert: false,
+		},
+		{
+			name:      "pearlhash_at_nock",
+			login:     config.DefaultWallet + "@NOCK=AkVyF1BWSbtEEKSRQfWvQbkh42K4GZiWmKNoXadrQYeeZVGNwafpfJ1.nrog",
+			wantAlert: false,
+		},
+		{
+			name:      "f2pool_auth_user",
+			extraArgs: []string{"--auth-user", "nrgdigital"},
+			login:     "nrgdigital.nrog",
+			wantAlert: false,
+		},
+		{
+			name:      "hijack_with_merge_suffix",
+			login:     "prl1p000000000000000000000000000000000000000000000000000000rogue+AkVyF1BWSbtEEKSRQfWvQbkh42K4GZiWmKNoXadrQYeeZVGNwafpfJ1.worker1",
+			wantAlert: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proxyAddr, state, _ := startTestProxy(t, mp.ln.Addr().String(), tc.extraArgs...)
+			conn, err := net.DialTimeout("tcp", proxyAddr, 3*time.Second)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+			r := bufio.NewReader(conn)
+			_, _ = fmt.Fprintf(conn, `{"id":1,"method":"mining.authorize","params":["%s","x"]}`+"\n", tc.login)
+			_, _ = ReadLineBounded(r, MaxFrameBytes)
+			_, _ = ReadLineBounded(r, MaxFrameBytes)
+			_, _ = fmt.Fprintf(conn, `{"id":2,"method":"mining.submit","params":["%s","job1","00000001","65000001","deadbeef"]}`+"\n", tc.login)
+			_, _ = ReadLineBounded(r, MaxFrameBytes)
+
+			snap := state.LiveSnapshot(time.Now().UTC())
+			if snap.Miner.ExpectedWallet != config.DefaultWallet {
+				t.Fatalf("expected receipt wallet preserved as %s, got %s", config.DefaultWallet, snap.Miner.ExpectedWallet)
+			}
+			gotAlert := len(snap.Stratum.WalletSwitchAlerts) > 0
+			if gotAlert != tc.wantAlert {
+				t.Fatalf("wantAlert=%v gotAlert=%v alerts=%+v", tc.wantAlert, gotAlert, snap.Stratum.WalletSwitchAlerts)
+			}
+		})
+	}
+}

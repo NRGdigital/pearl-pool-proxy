@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	Version                  = "1.3.0"
+	Version                  = "1.3.1"
 	ModeRig                  = "rig"
 	ModeServer               = "server"
 	DefaultListen            = "0.0.0.0:3333"
@@ -90,6 +90,7 @@ type Config struct {
 	UpstreamTLS             bool
 	UpstreamTLSInsecure     bool
 	ExpectedWallet          string
+	AuthUser                string
 	APIListenAddr           string
 	APIPort                 int
 	ReportURL               string
@@ -137,6 +138,7 @@ func Parse(args []string) (*Config, error) {
 	fs.StringVar(&cfg.UpstreamURL, "upstream", DefaultUpstream, "Upstream Stratum V1 URL (stratum+tcp://, stratum+ssl://, or host:port)")
 	fs.BoolVar(&cfg.UpstreamTLSInsecure, "upstream-tls-insecure", false, "Skip TLS certificate verification for upstream stratum+ssl:// connections")
 	fs.StringVar(&cfg.ExpectedWallet, "wallet", DefaultWallet, "Expected PRL wallet address audited on every mining.authorize")
+	fs.StringVar(&cfg.AuthUser, "auth-user", "", "Optional Stratum account/login username audited in mining.authorize (e.g. F2Pool account name) while preserving --wallet in receipts")
 	fs.StringVar(&cfg.APIListenAddr, "api-listen", DefaultAPIListen, "Local MCP & HTTP audit API listen address (host:port)")
 	fs.StringVar(&cfg.ReportURL, "report-url", DefaultReportURL, "Pearl Observer audit receipt ingestion endpoint")
 	fs.StringVar(&cfg.ObserverURL, "observer-url", DefaultObserverURL, "Canonical Pearl Observer web base URL for deep links")
@@ -186,6 +188,18 @@ func Parse(args []string) (*Config, error) {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// ExpectedAuthIdentity returns AuthUser when explicitly configured (e.g., F2Pool account names),
+// otherwise falling back to ExpectedWallet.
+func (c *Config) ExpectedAuthIdentity() string {
+	if c == nil {
+		return ""
+	}
+	if u := strings.TrimSpace(c.AuthUser); u != "" {
+		return u
+	}
+	return strings.TrimSpace(c.ExpectedWallet)
 }
 
 func (c *Config) resolveModeAndDefaults(setFlags map[string]bool) error {
@@ -322,6 +336,7 @@ func (c *Config) validate() error {
 		if c.ExpectedWallet == "" {
 			return errors.New("--wallet cannot be empty")
 		}
+		c.AuthUser = strings.TrimSpace(c.AuthUser)
 	}
 
 	if c.BzMinerURL != "" {

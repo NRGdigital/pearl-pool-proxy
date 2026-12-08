@@ -216,6 +216,19 @@ func SplitWalletWorker(login string) (wallet, worker string) {
 	return login, ""
 }
 
+// PrimaryWallet strips optional solo: prefixes and merge-mining suffixes
+// (+<aux> on LuckyPool, @<coin>=<aux> on PearlHash) when checking Stratum login identity.
+func PrimaryWallet(wallet string) string {
+	w := strings.TrimSpace(wallet)
+	if len(w) >= 5 && strings.EqualFold(w[:5], "solo:") {
+		w = strings.TrimSpace(w[5:])
+	}
+	if idx := strings.IndexAny(w, "+@"); idx > 0 {
+		w = strings.TrimSpace(w[:idx])
+	}
+	return w
+}
+
 // ExtractDifficulty extracts a positive float64 difficulty from mining.set_difficulty params.
 func ExtractDifficulty(params json.RawMessage) (float64, bool) {
 	var arr []any
