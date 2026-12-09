@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/big"
 	"net/url"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -2055,9 +2056,36 @@ func (s *State) buildWatchdogLocked(activeSec, elapsedSec float64) WatchdogStats
 
 // ParseUserAgent splits typical Stratum User-Agent strings like "BzMiner/100.82" or "SRBMiner-MULTI/3.8.9".
 func ParseUserAgent(ua string) (name, version string) {
+	name, version = parseUserAgentRaw(ua)
+	return CanonicalSoftwareName(name), version
+}
+
+// dashVersionUARe matches "name-v1.2.3" or "name-v1.2.3-0.1" (e.g. BzMiner's "bzminer-v100.93-0.1").
+var dashVersionUARe = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z][A-Za-z0-9_]*)*)-v?(\d+(?:\.\d+)*)(?:-\d+(?:\.\d+)*)?$`)
+
+// softwareAliases maps lower-cased spellings seen in Stratum User-Agents to one canonical
+// display name so the same miner never produces multiple benchmark listings.
+var softwareAliases = map[string]string{
+	"bzminer":        "BzMiner",
+	"srbminer-multi": "SRBMiner-MULTI",
+	"srbminer":       "SRBMiner-MULTI",
+}
+
+// CanonicalSoftwareName returns the canonical software name for known miners (case-insensitive).
+func CanonicalSoftwareName(name string) string {
+	if c, ok := softwareAliases[strings.ToLower(strings.TrimSpace(name))]; ok {
+		return c
+	}
+	return name
+}
+
+func parseUserAgentRaw(ua string) (name, version string) {
 	ua = strings.TrimSpace(ua)
 	if ua == "" {
 		return "", ""
+	}
+	if m := dashVersionUARe.FindStringSubmatch(ua); m != nil {
+		return m[1], m[2]
 	}
 	for _, sep := range []string{"/", " "} {
 		if idx := strings.Index(ua, sep); idx > 0 {
