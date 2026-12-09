@@ -91,6 +91,12 @@ POOLS: dict[str, PoolConfig] = {
         upstream="stratum+tcp://us.pearl.herominers.com:1200",
         fee_pct=1.0,
     ),
+    "gpupool": PoolConfig(
+        slug="gpupool",
+        name="GPUPool",
+        upstream="stratum+tcp://prl.gpupool.org:3336",
+        fee_pct=1.0,
+    ),
 }
 
 
@@ -249,18 +255,26 @@ class WaveDef:
     wave: int
     pool_slug: str
     assignments: dict[str, str]  # node_id -> miner_key
+    minutes_override: int | None = None
 
 
 WAVES: list[WaveDef] = [
-    WaveDef(1, "herominers",    {"nrog": "onezero-1.8.7", "r9700-1": "bz-100.82",   "r9700-2": "srb-3.8.9"}),
-    WaveDef(2, "pearl-fortune", {"nrog": "peak-2.22.4",   "r9700-1": "srb-3.8.9",   "r9700-2": "dyno-0.1.13"}),
-    WaveDef(3, "luckypool",     {"nrog": "forge-2.1.4",   "r9700-1": "dyno-0.1.13", "r9700-2": "bz-100.82"}),
-    WaveDef(4, "f2pool",        {"nrog": "tw-3.6.0",      "r9700-1": "bz-100.82",   "r9700-2": "srb-3.8.9"}),
-    WaveDef(5, "herominers",    {"nrog": "forge-2.1.4",   "r9700-1": "srb-3.9.3",   "r9700-2": "dyno-0.1.13"}),
-    WaveDef(6, "pearl-fortune", {"nrog": "bz-100.93",     "r9700-1": "bz-100.93",   "r9700-2": "srb-3.9.3"}),
-    WaveDef(7, "luckypool",     {"nrog": "srb-3.9.3",     "r9700-1": "srb-3.9.3",   "r9700-2": "bz-100.93"}),
-    WaveDef(8, "f2pool",        {"nrog": "dyno-0.1.13",   "r9700-1": "bz-100.93",   "r9700-2": "srb-3.9.3"}),
-    WaveDef(9, "herominers",    {"nrog": "bz-100.93",     "r9700-1": "bz-100.93",   "r9700-2": "srb-3.9.3"}),
+    WaveDef(1,  "herominers",    {"nrog": "onezero-1.8.7", "r9700-1": "bz-100.82",   "r9700-2": "srb-3.8.9"}),
+    WaveDef(2,  "pearl-fortune", {"nrog": "peak-2.22.4",   "r9700-1": "srb-3.8.9",   "r9700-2": "dyno-0.1.13"}),
+    WaveDef(3,  "luckypool",     {"nrog": "forge-2.1.4",   "r9700-1": "dyno-0.1.13", "r9700-2": "bz-100.82"}),
+    WaveDef(4,  "f2pool",        {"nrog": "tw-3.6.0",      "r9700-1": "bz-100.82",   "r9700-2": "srb-3.8.9"}),
+    WaveDef(5,  "herominers",    {"nrog": "forge-2.1.4",   "r9700-1": "srb-3.9.3",   "r9700-2": "dyno-0.1.13"}),
+    WaveDef(6,  "pearl-fortune", {"nrog": "bz-100.93",     "r9700-1": "bz-100.93",   "r9700-2": "srb-3.9.3"}),
+    WaveDef(7,  "luckypool",     {"nrog": "srb-3.9.3",     "r9700-1": "srb-3.9.3",   "r9700-2": "bz-100.93"}),
+    WaveDef(8,  "f2pool",        {"nrog": "dyno-0.1.13",   "r9700-1": "bz-100.93",   "r9700-2": "srb-3.9.3"}),
+    WaveDef(9,  "herominers",    {"nrog": "bz-100.93",     "r9700-1": "bz-100.93",   "r9700-2": "srb-3.9.3"}),
+    WaveDef(10, "gpupool",       {"nrog": "onezero-1.8.7", "r9700-1": "bz-100.82",   "r9700-2": "srb-3.8.9"},   minutes_override=30),
+    WaveDef(11, "gpupool",       {"nrog": "peak-2.22.4",   "r9700-1": "srb-3.8.9",   "r9700-2": "dyno-0.1.13"}, minutes_override=30),
+    WaveDef(12, "gpupool",       {"nrog": "forge-2.1.4",   "r9700-1": "dyno-0.1.13", "r9700-2": "bz-100.82"},   minutes_override=30),
+    WaveDef(13, "gpupool",       {"nrog": "tw-3.6.0",      "r9700-1": "bz-100.93",   "r9700-2": "srb-3.9.3"},   minutes_override=30),
+    WaveDef(14, "gpupool",       {"nrog": "bz-100.93",     "r9700-1": "srb-3.9.3",   "r9700-2": "bz-100.93"},   minutes_override=30),
+    WaveDef(15, "gpupool",       {"nrog": "srb-3.9.3",     "r9700-1": "srb-3.8.9",   "r9700-2": "dyno-0.1.13"}, minutes_override=30),
+    WaveDef(16, "gpupool",       {"nrog": "dyno-0.1.13",   "r9700-1": "bz-100.82",   "r9700-2": "srb-3.9.3"},   minutes_override=30),
 ]
 
 
@@ -898,8 +912,10 @@ def run_matrix(
             if w.wave < start_wave:
                 continue
             pool = POOLS[w.pool_slug]
+            effective_wave_minutes = w.minutes_override or wave_minutes
+            effective_audit_minutes = min(audit_minutes, max(20, effective_wave_minutes - 5))
             tag = f"wave{w.wave}_{pool.slug}"
-            print(f"\n=== Starting Wave {w.wave}/{len(WAVES)}: {pool.name} ({pool.upstream}) ===", flush=True)
+            print(f"\n=== Starting Wave {w.wave}/{len(WAVES)}: {pool.name} ({pool.upstream}, {effective_wave_minutes}m) ===", flush=True)
             stop_r9700_audit()
             stop_nrog_audit(nrog_procs)
             for fh in nrog_files:
@@ -910,7 +926,7 @@ def run_matrix(
             # Start r9700 slots
             for nid in ("r9700-1", "r9700-2"):
                 m = MINERS[w.assignments[nid]]
-                start_r9700_slot(tag, NODES[nid], pool, m, audit_minutes=audit_minutes, auto_report=True)
+                start_r9700_slot(tag, NODES[nid], pool, m, audit_minutes=effective_audit_minutes, auto_report=True)
                 active_nodes.append(nid)
                 print(f"  [{nid}] started {m.label}", flush=True)
 
@@ -918,7 +934,7 @@ def run_matrix(
             nrog_miner = MINERS[w.assignments["nrog"]]
             if nrog_miner.win_exe and nrog_miner.win_exe.exists():
                 nrog_procs, nrog_files = start_nrog_slot(
-                    tag, pool, nrog_miner, audit_minutes=audit_minutes, auto_report=True
+                    tag, pool, nrog_miner, audit_minutes=effective_audit_minutes, auto_report=True
                 )
                 active_nodes.append("nrog")
                 print(f"  [nrog] started {nrog_miner.label}", flush=True)
@@ -928,15 +944,15 @@ def run_matrix(
                 raise FileNotFoundError(f"Missing Windows miner for Wave {w.wave}: {nrog_miner.win_exe}")
 
             wave_start = time.time()
-            wave_end = wave_start + wave_minutes * 60.0
-            max_end = wave_start + max(wave_minutes, max_hold_minutes) * 60.0
+            wave_end = wave_start + effective_wave_minutes * 60.0
+            max_end = wave_start + max(effective_wave_minutes, max_hold_minutes) * 60.0
             is_last_wave_for_pool = w.wave == max(ww.wave for ww in WAVES if ww.pool_slug == w.pool_slug)
             fallback_done = False
 
             while True:
                 now_ts = time.time()
                 if now_ts >= wave_end:
-                    if not (wait_for_payout and is_last_wave_for_pool):
+                    if not (wait_for_payout and is_last_wave_for_pool and pool.slug != "gpupool"):
                         break
                     reached, note = check_pool_payout_status(pool.slug)
                     print(f"  [payout-hold] {note} reached={reached}", flush=True)
@@ -962,8 +978,8 @@ def run_matrix(
                     with open(progress_path, "a", encoding="utf-8") as pf:
                         pf.write(json.dumps(row) + "\n")
 
-                # Fallback publish check after audit_minutes + 2m
-                if not fallback_done and elapsed_min >= max(22.0, audit_minutes + 2.0):
+                # Fallback publish check after effective_audit_minutes + 2m
+                if not fallback_done and elapsed_min >= max(22.0, effective_audit_minutes + 2.0):
                     fallback_done = True
                     for nid in active_nodes:
                         try:
@@ -973,7 +989,7 @@ def run_matrix(
                                 else fetch_r9700_json(NODES[nid].api_port, "/audit/live")
                             )
                             s = summarize_snapshot(nid, snap)
-                            recent_submit = (s["last_submitted_at"] or 0) >= int(wave_start + max(0, audit_minutes - 5) * 60)
+                            recent_submit = (s["last_submitted_at"] or 0) >= int(wave_start + max(0, effective_audit_minutes - 5) * 60)
                             if s["baseline_ready"] and not recent_submit:
                                 print(f"  [{nid}] triggering fallback MCP submit_audit_receipt...", flush=True)
                                 if nid == "nrog":
