@@ -97,6 +97,12 @@ POOLS: dict[str, PoolConfig] = {
         upstream="stratum+tcp://prl.gpupool.org:3336",
         fee_pct=1.0,
     ),
+    "kryptex": PoolConfig(
+        slug="kryptex",
+        name="Kryptex",
+        upstream="stratum+tcp://prl.kryptex.network:7048",
+        fee_pct=1.0,
+    ),
 }
 
 
@@ -275,6 +281,7 @@ WAVES: list[WaveDef] = [
     WaveDef(14, "gpupool",       {"nrog": "bz-100.93",     "r9700-1": "srb-3.9.3",   "r9700-2": "bz-100.93"},   minutes_override=30),
     WaveDef(15, "gpupool",       {"nrog": "srb-3.9.3",     "r9700-1": "srb-3.8.9",   "r9700-2": "dyno-0.1.13"}, minutes_override=30),
     WaveDef(16, "gpupool",       {"nrog": "dyno-0.1.13",   "r9700-1": "bz-100.82",   "r9700-2": "srb-3.9.3"},   minutes_override=30),
+    WaveDef(17, "kryptex",       {"nrog": "bz-100.93",     "r9700-1": "bz-100.93",   "r9700-2": "srb-3.9.3"}),
 ]
 
 
